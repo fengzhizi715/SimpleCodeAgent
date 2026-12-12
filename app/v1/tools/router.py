@@ -9,7 +9,6 @@ from app.contracts.tool import ToolCall, ToolResult
 from app.core.logger import get_logger
 
 if TYPE_CHECKING:
-    from app.v1.tools.base import Tool
     from app.v1.tools.registry import ToolRegistry
 
 logger = get_logger(__name__)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
-from app.v3.contracts.agent_message_contracts import AgentMessage, AgentMessageType
+from app.v3.contracts.agent_message_contracts import AgentMessage
 from app.v3.contracts.audit_contracts import (
     AuditAction,
     AuditRecord,
@@ -420,6 +420,9 @@ class AutonomyRuntime:
                 )
                 return {"success": False, "error": "Autonomy task limit reached"}
 
+        if self.budget is not None:
+            self.budget.consume_step()
+
         self._record_audit(
             run_id=run_id,
             action=AuditAction.TASK_CREATED,
@@ -457,9 +460,6 @@ class AutonomyRuntime:
                 },
             )
         )
-
-        if self.budget is not None:
-            self.budget.consume_step()
 
         output = await self.skill_executor.execute(
             request.target_skill_name,

@@ -37,10 +37,10 @@ from app.v1.rag.rag_id_policy import strict_normalize_v2_rag_ids, strict_normali
 from app.v1.rag.vector_store import ChromaVectorStore
 from app.v3 import build_default_skill_registry
 from app.v3.contracts.event_contracts import V3Event
-from app.v3.contracts.replay_contracts import ReplayMode, ReplayPlan, ReplayResult
+from app.v3.contracts.replay_contracts import ReplayMode, ReplayPlan
 from app.v3.demo.recovery_demo import run_v3_recovery_demo
 from app.v3.demo.code_changed_demo import run_v3_code_changed_demo
-from app.v3.events.event_history import EventChainItem, EventChainTrace, build_event_chain_trace, format_event_chain_trace
+from app.v3.events.event_history import EventChainTrace, build_event_chain_trace, format_event_chain_trace
 from app.v3.replay import replay_by_chain, replay_by_event, replay_by_run, replay_event_chain
 from app.v3.runtime.runtime_summary import build_v3_runtime_summary
 
@@ -1546,7 +1546,7 @@ def delete_rag_source(request: RagDeleteSourceRequest) -> RagDeleteSourceRespons
 
 @router.post("/debug/rag/reindex-source", response_model=RagReindexSourceResponse, status_code=status.HTTP_200_OK)
 def reindex_rag_source(request: RagReindexSourceRequest) -> RagReindexSourceResponse:
-    """按 source 删除旧分块后重建索引。"""
+    """重建索引，成功后仅删除失效的旧分块。"""
     source = request.source.strip()
     if not source:
         raise HTTPException(status_code=400, detail="source 不能为空。")
@@ -1562,12 +1562,11 @@ def reindex_rag_source(request: RagReindexSourceRequest) -> RagReindexSourceResp
     vector_store = ChromaVectorStore()
     rag_config = RagConfigStore().get(normalized_rag_id)
     try:
-        deleted_chunks = vector_store.delete_by_source(source, rag_id=normalized_rag_id)
-        ingested_chunks = DocsIngestor(
+        ingested_chunks, deleted_chunks = DocsIngestor(
             vector_store=vector_store,
             chunk_size=rag_config.chunk_size,
             overlap=rag_config.overlap,
-        ).ingest_file(target_path, rag_id=normalized_rag_id)
+        ).reindex_file(target_path, rag_id=normalized_rag_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:

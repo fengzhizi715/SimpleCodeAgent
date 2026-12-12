@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from app.contracts.message import ChatMessage
-from app.contracts.run import RunChoice, RunRequest, RunResult
+from app.contracts.run import RunChoice, RunRequest, RunResult, RunUsage
 from app.llm.client import LLMProviderError
 from app.v1.runtime.context import RunContext
 from app.v1.runtime.state import AgentState
@@ -43,6 +43,7 @@ class RuntimeExecutor:
                 context=context,
                 state=state,
                 message="模型返回了空结果，系统已提前结束本轮执行。",
+                usage=result.usage,
             )
 
         first_choice = result.choices[0]
@@ -51,6 +52,7 @@ class RuntimeExecutor:
                 context=context,
                 state=state,
                 message="模型响应缺少 message 字段，系统已使用回退答案。",
+                usage=result.usage,
             )
 
         return result.model_copy(
@@ -67,6 +69,7 @@ class RuntimeExecutor:
         context: RunContext,
         state: AgentState,
         message: str,
+        usage: RunUsage | None = None,
     ) -> RunResult:
         """在模型返回异常时构造可继续消费的回退结果。"""
         # 回退结果仍然保持和正常结果同构，这样上层 loop 不需要分叉大量异常逻辑。
@@ -84,5 +87,6 @@ class RuntimeExecutor:
             run_id=context.run_id,
             step_count=state.step_count,
             status="failed",
+            usage=usage,
             final_output=message,
         )

@@ -6,7 +6,7 @@ Not a free-form agent chat system. Controlled execution messaging only.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.v3.contracts.agent_message_contracts import AgentMessage, AgentMessageType
@@ -126,7 +126,7 @@ class RuntimeMessaging:
                 self._messages.append(msg)
                 return None, msg.rejected_reason
             status = MessageStatus.DELAYED
-            deliver_at = datetime.now(UTC) + timedelta(seconds=delay_seconds)
+            deliver_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
 
         msg = RuntimeMessage(
             run_id=self.run_id,
@@ -154,7 +154,7 @@ class RuntimeMessaging:
             return None
 
         msg.status = MessageStatus.DELIVERED
-        msg.delivered_at = datetime.now(UTC)
+        msg.delivered_at = datetime.now(timezone.utc)
         return msg
 
     def tick(self) -> list[RuntimeMessage]:

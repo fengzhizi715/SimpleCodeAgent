@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from app.contracts.message import ChatMessage
+from app.contracts.run import RunUsage
 from app.contracts.tool import ToolResult
 from app.contracts.trace import TraceEvent
 
@@ -39,6 +40,17 @@ class AgentState:
     fallback_count: int = 0
     trace_events: list[TraceEvent] = field(default_factory=list)
     last_successful_tool_result: ToolResult | None = None
+    usage: RunUsage | None = None
+
+    def add_usage(self, usage: RunUsage | None) -> None:
+        """累计各轮消耗，不修改 Provider 返回的对象。"""
+        if usage is None:
+            return
+        if self.usage is None:
+            self.usage = RunUsage()
+        self.usage.prompt_tokens += usage.prompt_tokens
+        self.usage.completion_tokens += usage.completion_tokens
+        self.usage.total_tokens += usage.total_tokens
 
     @property
     def is_finished(self) -> bool:

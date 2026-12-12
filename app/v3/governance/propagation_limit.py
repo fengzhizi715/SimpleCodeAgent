@@ -38,8 +38,10 @@ class PropagationState:
         self.consecutive_rule_hits.pop(rule_id, None)
 
     def consume_autonomy_task(self) -> bool:
+        if self.autonomy_tasks_exceeded:
+            return False
         self.autonomy_task_count += 1
-        return not self.autonomy_tasks_exceeded
+        return True
 
     def set_depth(self, depth: int) -> bool:
         self.current_depth = depth

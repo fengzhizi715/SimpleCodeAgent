@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from app.contracts.agent import AgentResult, AgentSpec, AgentTask, SharedWorkspace
@@ -104,7 +104,7 @@ class AgentBase(ABC):
         payload: dict[str, object] | None = None,
     ) -> TraceEvent:
         """为当前 Agent 任务创建标准 Trace 事件。"""
-        timestamp = datetime.now(UTC).isoformat()
+        timestamp = datetime.now(timezone.utc).isoformat()
         return TraceEvent(
             run_id=context.run_id,
             root_run_id=context.run_id,

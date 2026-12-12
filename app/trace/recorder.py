@@ -21,24 +21,23 @@ class JsonlTraceRecorder:
 
     def __init__(self, run_id: str, trace_dir: str | Path | None = None) -> None:
         self.trace_dir = Path(trace_dir) if trace_dir else BASE_DIR / ".traces"
-        self.trace_dir.mkdir(parents=True, exist_ok=True)
         self.file_path = self.trace_dir / f"{run_id}.jsonl"
 
     def record(self, event: TraceEvent) -> None:
         """追加写入单个 Trace 事件。写入失败时仅记录警告，不抛异常。"""
-        try:
-            with self.file_path.open("a", encoding="utf-8") as file:
-                file.write(json.dumps(event.model_dump(), ensure_ascii=False) + "\n")
-        except OSError:
-            logger.warning("JSONL trace write failed: file=%s", self.file_path)
+        self.record_many([event])
 
     def record_many(self, events: list[TraceEvent]) -> None:
         """追加写入多个 Trace 事件。写入失败时仅记录警告，不抛异常。"""
         if not events:
             return
         try:
+            if self.file_path.parent != self.trace_dir or self.file_path.is_symlink():
+                logger.warning("Invalid JSONL trace path: file=%s", self.file_path)
+                return
+            self.trace_dir.mkdir(parents=True, exist_ok=True)
             with self.file_path.open("a", encoding="utf-8") as file:
                 for event in events:
-                    file.write(json.dumps(event.model_dump(), ensure_ascii=False) + "\n")
-        except OSError:
+                    file.write(json.dumps(event.model_dump(mode="json"), ensure_ascii=False) + "\n")
+        except (OSError, TypeError, ValueError):
             logger.warning("JSONL trace write failed: file=%s", self.file_path)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -108,7 +108,7 @@ class DelegationRecord(BaseModel):
     status: AgentTaskStatus = "pending"
     summary: str = ""
     error_message: str | None = None
-    started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    started_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     finished_at: str | None = None
 
 

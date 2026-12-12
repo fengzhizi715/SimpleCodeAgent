@@ -102,7 +102,11 @@ class PlanningSkill(Skill):
             planner_notes_prefix=llm_decision.planner_notes,
         )
 
+        recovery_strategy = llm_decision.recovery_strategy or self._select_recovery_strategy(
+            user_goal=user_goal, goal_kind=effective_goal_kind,
+        )
         trigger_rules = self._build_trigger_templates(
+            recovery_strategy=recovery_strategy,
             user_goal=user_goal,
             goal_kind=effective_goal_kind,
             workspace_root=str(profile["workspace_root"]),
@@ -111,13 +115,8 @@ class PlanningSkill(Skill):
             coding_execution_mode=coding_execution_mode,
             external_coding=external_coding,
         )
-        recovery_strategy = (
-            llm_decision.recovery_strategy
-            or self._select_recovery_strategy(
-                user_goal=user_goal,
-                goal_kind=effective_goal_kind,
-            )
-        ) if trigger_rules else RecoveryStrategy.NONE
+        if not trigger_rules:
+            recovery_strategy = RecoveryStrategy.NONE
         planning_result = PlanningResult.model_validate(
             {
                 "graph": {
@@ -240,6 +239,8 @@ class PlanningSkill(Skill):
                 },
             ),
         )
+        if not response.choices:
+            raise ValueError("LLM planning returned no choices")
         content = self._extract_json_payload(response.choices[0].message.content or "")
         try:
             raw = json.loads(content)
@@ -271,6 +272,7 @@ class PlanningSkill(Skill):
     def _build_trigger_templates(
         self,
         *,
+        recovery_strategy: RecoveryStrategy,
         user_goal: str,
         goal_kind: str,
         workspace_root: str,
@@ -282,7 +284,8 @@ class PlanningSkill(Skill):
         if goal_kind not in {"coding", "testing", "general"} or not test_command:
             return []
 
-        recovery_strategy = self._select_recovery_strategy(user_goal=user_goal, goal_kind=goal_kind)
+        if recovery_strategy == RecoveryStrategy.NONE:
+            return []
         fix_goal = (
             "A test step failed in this repository. "
             f"Fix the failing implementation with the smallest possible code change so `{test_command}` passes. "
@@ -301,7 +304,6 @@ class PlanningSkill(Skill):
                         "goal": fix_goal,
                         "workspace_root": workspace_root,
                         "command": test_command,
-                        "allow_mock_fallback": False,
                         "resume_from_failure": True,
                         "max_rounds": 2,
                         "coding_execution_mode": coding_execution_mode,
@@ -322,7 +324,6 @@ class PlanningSkill(Skill):
                 "input_mapping": {
                     "goal": fix_goal,
                     "workspace_root": workspace_root,
-                    "allow_mock_fallback": False,
                     "execution_mode": coding_execution_mode,
                     "success_criteria": [f"{test_command} passes"],
                     **external_coding,

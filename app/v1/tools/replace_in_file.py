@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from app.contracts.tool import ToolDefinition, ToolResult
-from app.v1.tools.base import Tool
+from app.v1.tools.base import Tool, validate_file_edit
 
 
 class ReplaceInFileTool(Tool):
@@ -33,6 +33,9 @@ class ReplaceInFileTool(Tool):
         )
 
     def execute(self, arguments: dict[str, object], tool_call_id: str) -> ToolResult:
+        error = validate_file_edit("replace", arguments)
+        if error:
+            return self.error(tool_call_id=tool_call_id, message=error)
         raw_path = str(arguments.get("path", ""))
         old_text = str(arguments.get("old_text", ""))
         new_text = str(arguments.get("new_text", ""))

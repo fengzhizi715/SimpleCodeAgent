@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 from uuid import uuid4
@@ -43,7 +43,7 @@ class AuditRecord(BaseModel):
     reason: str
     summary: str
     details: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class DecisionTrace(BaseModel):
@@ -60,7 +60,7 @@ class DecisionTrace(BaseModel):
     reason: str
     factors: list[dict[str, Any]] = Field(default_factory=list)
     summary: str
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class GovernanceAction(BaseModel):
@@ -75,7 +75,7 @@ class GovernanceAction(BaseModel):
     target_type: str
     reason: str
     parameters: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class StopReason(BaseModel):
@@ -102,4 +102,4 @@ class StopReason(BaseModel):
     actor: str
     summary: str
     details: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from app.contracts.tool import ToolDefinition, ToolResult
-from app.v1.tools.base import Tool
+from app.core.exceptions import AppError
+from app.v1.tools.base import Tool, validate_file_edit
 
 
 class MultiFilePatchTool(Tool):
@@ -67,17 +68,17 @@ class MultiFilePatchTool(Tool):
         if not isinstance(raw_patches, list) or not raw_patches:
             return self.error(tool_call_id=tool_call_id, message="Patches must be a non-empty array.")
 
+        staged: dict[Path, str] = {}
         try:
-            planned_patches = [self._plan_patch(raw_patch) for raw_patch in raw_patches]
-        except ValueError as exc:
+            planned_patches = [self._plan_patch(raw_patch, staged) for raw_patch in raw_patches]
+            for path in staged:
+                if any(parent in staged or (parent.exists() and not parent.is_dir()) for parent in path.parents):
+                    raise ValueError(f"File path conflicts with a parent file: {path}")
+        except (AppError, OSError, ValueError) as exc:
             return self.error(tool_call_id=tool_call_id, message=str(exc))
 
         if not dry_run:
-            for planned_patch in planned_patches:
-                path = planned_patch["path"]
-                after = planned_patch["after"]
-                assert isinstance(path, Path)
-                assert isinstance(after, str)
+            for path, after in staged.items():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(after, encoding="utf-8")
 
@@ -86,7 +87,7 @@ class MultiFilePatchTool(Tool):
             content={
                 "ok": True,
                 "dry_run": dry_run,
-                "file_count": len(planned_patches),
+                "file_count": len(staged),
                 "patches": [
                     {
                         "mode": planned_patch["mode"],
@@ -101,7 +102,7 @@ class MultiFilePatchTool(Tool):
             },
         )
 
-    def _plan_patch(self, raw_patch: object) -> dict[str, Any]:
+    def _plan_patch(self, raw_patch: object, staged: dict[Path, str]) -> dict[str, Any]:
         if not isinstance(raw_patch, dict):
             raise ValueError("Each patch must be an object.")
 
@@ -109,12 +110,19 @@ class MultiFilePatchTool(Tool):
         raw_path = str(raw_patch.get("path", "")).strip()
         if mode not in {"write", "append", "replace"}:
             raise ValueError(f"Unsupported patch mode: {mode or '<empty>'}")
-        if not raw_path:
-            raise ValueError("Patch path must not be empty.")
+        error = validate_file_edit(mode, raw_patch)
+        if error:
+            raise ValueError(error)
 
         path = self.resolve_path(raw_path)
-        existed_before = path.exists()
-        before = path.read_text(encoding="utf-8", errors="replace") if existed_before and path.is_file() else ""
+        if path in staged:
+            existed_before = True
+            before = staged[path]
+        else:
+            existed_before = path.exists()
+            if existed_before and not path.is_file():
+                raise ValueError(f"Not a regular file: {raw_path}")
+            before = path.read_text(encoding="utf-8") if existed_before else ""
 
         replacements = 0
         if mode == "write":
@@ -125,13 +133,14 @@ class MultiFilePatchTool(Tool):
         else:
             old_text = str(raw_patch.get("old_text", ""))
             new_text = str(raw_patch.get("new_text", ""))
-            if not existed_before or not path.is_file():
+            if not existed_before:
                 raise ValueError(f"File not found for replace patch: {raw_path}")
             replacements = before.count(old_text)
             if replacements == 0:
                 raise ValueError(f"Target text not found for replace patch: {raw_path}")
             after = before.replace(old_text, new_text)
 
+        staged[path] = after
         return {
             "mode": mode,
             "path": path,

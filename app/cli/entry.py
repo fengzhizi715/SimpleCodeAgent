@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
+from app.contracts.run import RunResult
 from app.core.config import settings
 from app.core.exceptions import AppError, RagIdValidationError, UnsupportedAgentVersionError
 from app.core.logger import get_logger, log_context
@@ -79,15 +80,15 @@ def build_cli_parser(
         "--max-steps",
         dest="max_steps",
         type=int,
-        default=3,
-        help="Maximum execution steps.",
+        default=None,
+        help="Maximum execution steps (V1/V2 default 3, V3 default 100).",
     )
     parser.add_argument(
         "--run-timeout-seconds",
         dest="run_timeout_seconds",
         type=int,
-        default=120,
-        help="Per-run timeout in seconds for v1 execution.",
+        default=None,
+        help="Per-run timeout in seconds (V1/V2 default 120, V3 default 600).",
     )
     if include_trace:
         parser.add_argument(
@@ -122,48 +123,64 @@ def run_agent_task(
     temperature: float,
     session_id: str,
     workdir: str,
-    max_steps: int,
-    run_timeout_seconds: int,
+    max_steps: int | None,
+    run_timeout_seconds: int | None,
     include_trace: bool = False,
-) -> tuple:
+) -> tuple[RunResult | dict[str, Any], str, str, list[str]]:
     """执行一次 Agent 任务，供多个 CLI 入口复用。"""
     if not task:
         raise AppError("Prompt is required. Example: python -m app.main 'Hello'")
     resolved_version = ensure_supported_version(version)
+    if max_steps is not None and max_steps < 1:
+        raise AppError("--max-steps must be positive.")
+    if run_timeout_seconds is not None and run_timeout_seconds < 1:
+        raise AppError("--run-timeout-seconds must be positive.")
 
-    if resolved_version == "v3":
-        result = asyncio.run(
-            run_v3(
-                goal=task,
-                workdir=workdir or ".",
-                session_id=session_id or None,
-                model=model or None,
-                include_events=include_trace,
-                include_trace=include_trace,
-            )
+    provider = None
+    if model and (api_key or service_token):
+        provider = OpenAICompatibleProvider(
+            base_url=base_url,
+            api_key=api_key,
+            service_token=service_token,
+            auth_mode=settings.llm_auth_mode,
+            reasoning_param_style=settings.llm_reasoning_param_style,
+            model=model,
+            timeout=settings.llm_timeout,
         )
-        report = result["report"]
+    if resolved_version == "v3":
+        resolved_session_id = session_id or str(uuid4())
+        try:
+            result = asyncio.run(
+                run_v3(
+                    goal=task,
+                    workdir=workdir or ".",
+                    session_id=resolved_session_id,
+                    model=model or None,
+                    provider=provider,
+                    max_steps=max_steps,
+                    max_runtime_seconds=run_timeout_seconds,
+                    include_events=include_trace,
+                    include_trace=include_trace,
+                )
+            )
+        except ValueError as exc:
+            raise AppError(str(exc)) from exc
         return (
             result,
             resolved_version,
-            "",
+            resolved_session_id,
             [f"{item.get('event_type')}: {item.get('message')}" for item in result["trace"]] if include_trace else [],
         )
 
+    if max_steps is None:
+        max_steps = 3
+    if run_timeout_seconds is None:
+        run_timeout_seconds = 120
     if not model:
         raise AppError("Missing model. Set LLM_MODEL or pass --model.")
-    if not (api_key or service_token):
+    if provider is None:
         raise AppError("Missing auth credentials. Set LLM_API_KEY / LLM_SERVICE_TOKEN or pass --api-key / --service-token.")
 
-    provider = OpenAICompatibleProvider(
-        base_url=base_url,
-        api_key=api_key,
-        service_token=service_token,
-        auth_mode=settings.llm_auth_mode,
-        reasoning_param_style=settings.llm_reasoning_param_style,
-        model=model,
-        timeout=settings.llm_timeout,
-    )
     resolved_session_id = derive_project_session_id(session_id or str(uuid4()), workdir)
     with log_context(session_id=resolved_session_id):
         logger.info(
@@ -187,9 +204,10 @@ def run_agent_task(
                     task=task,
                     session_id=resolved_session_id,
                     tool_registry=tool_registry,
-                    workspace_root=workdir or ".",
+                    workspace_root=tool_registry.workspace_root,
                     reasoning_mode=reasoning_mode,
                     max_steps=max_steps,
+                    run_timeout_seconds=run_timeout_seconds,
                 )
             except RagIdValidationError as exc:
                 raise AppError(str(exc)) from exc
@@ -245,7 +263,10 @@ def run_agent_task(
         trace_lines: list[str] = []
         if include_trace and result.run_id:
             trace_repo = SQLiteTraceRepository(repository.db)
-            events = trace_repo.query_timeline(result.run_id)
+            if resolved_version == "v1" and result.plan:
+                events = trace_repo.query_timeline_by_root(result.run_id)
+            else:
+                events = trace_repo.query_timeline(result.run_id)
             trace_lines = [f"{event.event_type}: {event.message}" for event in events]
 
         return (
@@ -258,13 +279,13 @@ def run_agent_task(
 
 def print_run_result(
     *,
-    result,
+    result: RunResult | dict[str, Any],
     version: str,
     session_id: str,
     trace_lines: list[str] | None = None,
-) -> None:
-    """统一输出运行结果。"""
-    if version == "v3":
+) -> int:
+    """输出完整报告后返回 CLI 退出码，未完成的任务不能作为验证成功。"""
+    if isinstance(result, dict):
         report = result["report"]
         print(
             format_v3_result(
@@ -275,11 +296,13 @@ def print_run_result(
                 trace=result.get("trace"),
             )
         )
-        return
+        print(f"Session ID: {session_id}")
+        return 0 if report.status.value == "completed" else 1
     print("Answer:")
     print(result.final_output)
     print()
     print(f"Version: {version}")
+    print(f"Status: {result.status}")
     print(f"Reasoning Mode: {result.reasoning_mode}")
     print(f"Direct Tool Execution Used: {'yes' if result.direct_tool_execution_used else 'no'}")
     print()
@@ -305,6 +328,7 @@ def print_run_result(
         print("Trace:")
         for line in trace_lines:
             print(f"- {line}")
+    return 0 if result.status == "completed" else 1
 
 
 def print_agent_matrix() -> None:

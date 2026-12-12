@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from app.v3.skills.base import Skill
-from app.v3.contracts.skill_contracts import SkillInput, SkillOutput
+from app.v3.contracts.skill_contracts import SkillInput, SkillOutput, SkillSpec
 from app.v3.runtime.skill_executor import SkillExecutor
 
 
@@ -14,7 +12,7 @@ class TDDSkill(Skill):
 
     def __init__(
         self,
-        spec,
+        spec: SkillSpec,
         skill_executor: SkillExecutor,
         *,
         test_skill_name: str = "test_runner",
@@ -27,165 +25,106 @@ class TDDSkill(Skill):
 
     async def execute(self, skill_input: SkillInput) -> SkillOutput:
         max_rounds = int(skill_input.payload.get("max_rounds", 2))
-        last_error = "Tests still failing after max rounds"
+        if max_rounds < 1:
+            return SkillOutput(
+                success=False, summary="TDD requires at least one round", error="invalid_max_rounds"
+            )
         rounds: list[dict[str, object]] = []
-        resume_from_failure = bool(skill_input.payload.get("resume_from_failure", False))
-        source_event = skill_input.context.get("source_event")
-        resumed_failure = self._build_resumed_failure_result(source_event) if resume_from_failure else None
+        failure = None
+        if skill_input.payload.get("resume_from_failure"):
+            failure = self._build_resumed_failure_result(skill_input.context.get("source_event"))
+        resumed = failure is not None
+        if failure is None:
+            initial = await self.skill_executor.execute(self.test_skill_name, skill_input)
+            if initial.success:
+                return SkillOutput(
+                    success=True,
+                    summary="Tests passed without changes",
+                    data={"test_result": initial.data, "rounds": rounds},
+                )
+            failure = initial.model_dump()
 
-        if resumed_failure is not None:
-            fast_fail = self._should_fast_fail(resumed_failure)
+        # 未单独配置复测命令时沿用首次失败的命令，包括由仓库类型自动选出的命令。
+        failure_data = failure.get("data")
+        if isinstance(failure_data, dict):
+            command = (
+                skill_input.payload.get("command")
+                or skill_input.payload.get("test_command")
+                or failure_data.get("executed_command")
+            )
+            if command:
+                skill_input = skill_input.model_copy(update={"payload": {**skill_input.payload, "command": command}})
+
+        # 每轮使用上次失败的结果，修复后立即验证，包括最后一次允许的修复。
+        for index in range(max_rounds):
+            fast_fail = self._should_fast_fail(failure)
             if fast_fail is not None:
                 return SkillOutput(
                     success=False,
                     summary=fast_fail,
-                    error=resumed_failure.get("error"),
-                    data={"rounds": rounds, "last_test_result": resumed_failure},
+                    error=str(failure.get("error")),
+                    data={"rounds": rounds, "last_test_result": failure},
                 )
-            coding_result = await self.skill_executor.execute(
+            coding = await self.skill_executor.execute(
                 self.coding_skill_name,
                 SkillInput(
                     run_id=skill_input.run_id,
                     payload=skill_input.payload,
-                    context={
-                        **skill_input.context,
-                        "last_test_result": resumed_failure,
-                        "round_index": 0,
-                    },
+                    context={**skill_input.context, "last_test_result": failure, "round_index": index},
                 ),
             )
-            if not coding_result.success:
-                return SkillOutput(
-                    success=False,
-                    summary="TDD skill failed during recovery coding round",
-                    error=coding_result.error or coding_result.summary,
-                    data={"coding_result": coding_result.data, "rounds": rounds},
-                )
-            if not self._has_code_changes(coding_result.data):
-                return SkillOutput(
-                    success=False,
-                    summary="TDD skill stopped because coding produced no file changes",
-                    error="no_code_changes",
-                    data={"coding_result": coding_result.data, "rounds": rounds, "error": "no_code_changes"},
-                )
-
-            verification_result = await self._run_verification_sequence(
-                skill_input=skill_input,
-                coding_result=coding_result.data,
-                round_index=0,
-            )
-            rounds.append(
-                {
-                    "round_index": 0,
-                    "phase": "trigger_recovery",
-                    "coding_summary": coding_result.summary,
-                    "verification_summary": verification_result.summary,
-                    "verification_success": verification_result.success,
-                    "verification_branch": verification_result.data.get("verification_branch_summary", {}),
-                }
-            )
-            if verification_result.success:
-                return SkillOutput(
-                    success=True,
-                    summary="TDD recovery finished after triggered fix and re-test",
-                    data={
-                        "coding_result": coding_result.data,
-                        "test_result": verification_result.data,
-                        "rounds": rounds,
-                    },
-                )
-            branch_summary = verification_result.data.get("verification_branch_summary", {})
-            if isinstance(branch_summary, dict) and branch_summary.get("failed_stage") == "full_suite":
-                return SkillOutput(
-                    success=False,
-                    summary=verification_result.summary,
-                    error=verification_result.error,
-                    data={
-                        "coding_result": coding_result.data,
-                        "test_result": verification_result.data,
-                        "verification_branch_summary": branch_summary,
-                        "rounds": rounds,
-                    },
-                )
-
-            last_error = verification_result.error or verification_result.summary
-
-        start_round = 1 if resumed_failure is not None else 0
-        for round_index in range(start_round, max_rounds):
-            test_result = await self.skill_executor.execute(
-                self.test_skill_name,
-                SkillInput(
-                    run_id=skill_input.run_id,
-                    payload=skill_input.payload,
-                    context={
-                        **skill_input.context,
-                        "round_index": round_index,
-                    },
-                ),
-            )
-            if test_result.success:
-                return SkillOutput(
-                    success=True,
-                    summary=f"TDD loop finished in round {round_index + 1}",
-                    data={"test_result": test_result.data, "rounds": rounds},
-                )
-
-            last_error = test_result.error or test_result.summary
-            fast_fail = self._should_fast_fail(test_result.model_dump())
-            if fast_fail is not None:
-                return SkillOutput(
-                    success=False,
-                    summary=fast_fail,
-                    error=test_result.error or test_result.summary,
-                    data={"test_result": test_result.data, "rounds": rounds},
-                )
-
-            coding_result = await self.skill_executor.execute(
-                self.coding_skill_name,
-                SkillInput(
-                    run_id=skill_input.run_id,
-                    payload=skill_input.payload,
-                    context={
-                        **skill_input.context,
-                        "last_test_result": test_result.model_dump(),
-                        "round_index": round_index,
-                    },
-                ),
-            )
-            rounds.append(
-                {
-                    "round_index": round_index,
-                    "phase": "loop_recovery",
-                    "test_summary": test_result.summary,
-                    "coding_summary": coding_result.summary,
-                    "coding_success": coding_result.success,
-                }
-            )
-            if not coding_result.success:
+            details = {"coding_result": coding.data, "rounds": rounds}
+            if not coding.success:
                 return SkillOutput(
                     success=False,
                     summary="TDD skill failed during coding round",
-                    error=coding_result.error or coding_result.summary,
-                    data={"test_result": test_result.data, "coding_result": coding_result.data, "rounds": rounds},
+                    error=coding.error or coding.summary,
+                    data=details,
                 )
-            if not self._has_code_changes(coding_result.data):
+            if not self._has_code_changes(coding.data):
                 return SkillOutput(
                     success=False,
                     summary="TDD skill stopped because coding produced no file changes",
                     error="no_code_changes",
-                    data={
-                        "test_result": test_result.data,
-                        "coding_result": coding_result.data,
-                        "rounds": rounds,
-                        "error": "no_code_changes",
-                    },
+                    data={**details, "error": "no_code_changes"},
                 )
+            verification = await self._run_verification_sequence(
+                skill_input=skill_input,
+                coding_result=coding.data,
+                round_index=index,
+            )
+            branch = verification.data.get("verification_branch_summary", {})
+            rounds.append(
+                {
+                    "round_index": index,
+                    "phase": "trigger_recovery" if resumed and index == 0 else "loop_recovery",
+                    "coding_summary": coding.summary,
+                    "verification_summary": verification.summary,
+                    "verification_success": verification.success,
+                    "verification_branch": branch,
+                }
+            )
+            details["test_result"] = verification.data
+            if verification.success:
+                return SkillOutput(
+                    success=True,
+                    summary=f"TDD recovery verified in round {index + 1}",
+                    data=details,
+                )
+            if isinstance(branch, dict) and branch.get("failed_stage") == "full_suite":
+                return SkillOutput(
+                    success=False,
+                    summary=verification.summary,
+                    error=verification.error,
+                    data={**details, "verification_branch_summary": branch},
+                )
+            failure = verification.model_dump()
 
         return SkillOutput(
             success=False,
             summary="TDD skill reached max rounds",
-            error=last_error,
-            data={"rounds": rounds},
+            error=str(failure.get("error") or failure.get("summary")),
+            data=details,
         )
 
     def _build_resumed_failure_result(self, source_event: object) -> dict[str, object] | None:
@@ -264,7 +203,9 @@ class TDDSkill(Skill):
                 error=last_result.error,
                 data=data,
             )
-        return SkillOutput(success=False, summary="No verification command was generated", error="no_verification_command")
+        return SkillOutput(
+            success=False, summary="No verification command was generated", error="no_verification_command"
+        )
 
     def _build_verification_commands(
         self,
@@ -275,9 +216,7 @@ class TDDSkill(Skill):
         commands: list[str] = []
         changed_test_files = self._collect_changed_test_files(coding_result)
         preferred_targets = [
-            str(item)
-            for item in skill_input.payload.get("preferred_test_targets", [])
-            if str(item).strip()
+            str(item) for item in skill_input.payload.get("preferred_test_targets", []) if str(item).strip()
         ]
         seen: set[str] = set()
 
@@ -340,4 +279,6 @@ class TDDSkill(Skill):
         failure_type = str(test_result.get("error") or "").strip()
         if failure_type == "no_tests_collected":
             return "TDD skill stopped because no tests were collected"
+        if failure_type in {"command_blocked", "timeout"}:
+            return f"TDD verification did not complete: {failure_type}"
         return None

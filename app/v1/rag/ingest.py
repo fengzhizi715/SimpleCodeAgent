@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 
@@ -43,42 +44,36 @@ class DocsIngestor:
             for path in root.rglob("*")
             if path.is_file() and self._is_supported_file(path)
         ]
-        all_chunks = self._build_chunks(files)
-
-        if not all_chunks:
-            return 0
-
-        embeddings = self.embedding_provider.embed_texts([chunk.content for chunk in all_chunks])
-        self.vector_store.upsert(all_chunks, embeddings, rag_id=rag_id)
-        return len(all_chunks)
+        count, _ = self._index_files(files, rag_id)
+        return count
 
     def ingest_file(self, file_path: str | Path, rag_id: str | None = None) -> int:
         """导入单个文件并返回分块数量。"""
+        count, _ = self.reindex_file(file_path, rag_id)
+        return count
+
+    def reindex_file(self, file_path: str | Path, rag_id: str | None = None) -> tuple[int, int]:
+        """返回写入分块数与清理的过期分块数。"""
         path = Path(file_path).resolve()
         if not path.is_file():
             raise FileNotFoundError(f"文件不存在: {path}")
         if not self._is_supported_file(path):
             raise ValueError("不支持的文件类型，仅支持: .txt, .md, .py, .pdf, .docx")
 
-        all_chunks = self._build_chunks([path])
-        if not all_chunks:
-            return 0
+        return self._index_files([path], rag_id)
 
-        embeddings = self.embedding_provider.embed_texts([chunk.content for chunk in all_chunks])
-        self.vector_store.upsert(all_chunks, embeddings, rag_id=rag_id)
-        return len(all_chunks)
-
-    def _build_chunks(self, files: list[Path]) -> list[DocumentChunk]:
-        """读取文件并构建文本分块。"""
+    def _index_files(self, files: list[Path], rag_id: str | None) -> tuple[int, int]:
         all_chunks: list[DocumentChunk] = []
+        sources: list[str] = []
         for path in files:
             text = self._read_file(path)
-            if not text.strip():
-                continue
             try:
                 source = path.relative_to(BASE_DIR.resolve())
             except ValueError:
-                source = path.name
+                # 区分仓库外不同目录中的同名文件，不将本机绝对路径暴露给模型。
+                directory_id = sha256(str(path.parent).encode("utf-8")).hexdigest()[:16]
+                source = Path("external") / directory_id / path.name
+            sources.append(str(source))
             all_chunks.extend(
                 chunk_text(
                     source=source,
@@ -87,7 +82,10 @@ class DocsIngestor:
                     overlap=self.overlap,
                 )
             )
-        return all_chunks
+        texts = [chunk.content for chunk in all_chunks]
+        embeddings = self.embedding_provider.embed_texts(texts) if texts else []
+        deleted = self.vector_store.replace_sources(sources, all_chunks, embeddings, rag_id=rag_id)
+        return len(all_chunks), deleted
 
     def _is_supported_file(self, path: Path) -> bool:
         """判断当前文件是否支持导入。"""

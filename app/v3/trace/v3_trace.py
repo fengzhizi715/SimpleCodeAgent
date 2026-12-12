@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from app.v3.events.event_bus import EventBus
 from app.contracts.trace import TraceEvent
-from app.v3.contracts.event_contracts import V3Event
+from app.v3.contracts.event_contracts import EventType, V3Event
 
 
 def event_to_trace(event: V3Event) -> TraceEvent:
@@ -25,19 +25,6 @@ def attach_trace_collector(event_bus: EventBus) -> list[TraceEvent]:
     async def _handler(event: V3Event) -> None:
         traces.append(event_to_trace(event))
 
-    for event_type in [
-        "graph_started",
-        "graph_finished",
-        "skill_started",
-        "skill_finished",
-        "skill_failed",
-        "trigger_skipped",
-        "test_started",
-        "test_passed",
-        "test_failed",
-        "code_updated",
-        "llm_called",
-        "llm_responded",
-    ]:
-        event_bus.subscribe(event_type, _handler)
+    for event_type in EventType:
+        event_bus.subscribe(event_type.value, _handler)
     return traces

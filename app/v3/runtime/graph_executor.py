@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING
 from app.v3.contracts.agent_message_contracts import AgentMessage, AgentMessageType
 from app.v3.contracts.audit_contracts import StopReason
 from app.v3.contracts.event_contracts import EventType, V3Event
-from app.v3.contracts.graph_contracts import TaskGraph, TaskNodeStatus
-from app.v3.contracts.skill_contracts import SkillInput
+from app.v3.contracts.graph_contracts import TaskGraph, TaskNode, TaskNodeStatus
+from app.v3.contracts.skill_contracts import SkillInput, SkillOutput
 from app.v3.events.event_bus import EventBus
 from app.v3.events.event_store import EventStore
 from app.v3.governance.execution_budget import ExecutionBudgetState
@@ -46,15 +46,13 @@ class GraphExecutor:
         failed: set[str] = set()
         skipped_recorded: set[str] = set()
 
-        while len(completed) + len(failed) < len(graph.nodes):
-            if self._should_stop_for_budget():
-                self._mark_pending_nodes_as_skipped(
-                    graph=graph,
-                    context=context,
-                    reason=self._budget_stop_reason(),
-                )
-                break
+        while True:
             ready_nodes = runtime.get_ready_nodes(completed, failed)
+            if ready_nodes and self._should_stop_for_budget():
+                self._mark_pending_nodes_as_skipped(
+                    graph=graph, context=context, reason=self._budget_stop_reason(),
+                )
+                ready_nodes = []
             await self._record_newly_skipped_nodes(
                 graph=graph,
                 context=context,
@@ -66,26 +64,14 @@ class GraphExecutor:
 
             context_snapshot = dict(context.shared_state)
             request_message_ids: dict[str, str] = {}
-
             wave_nodes: list[TaskNode] = []
             for node in ready_nodes:
+                # 只启动本轮预算内的节点。后续节点在下一轮统一记录停止原因。
+                if self._should_stop_for_budget():
+                    break
                 if self.budget is not None and not self.budget.consume_step():
-                    for wn in wave_nodes:
-                        wn.status = TaskNodeStatus.SKIPPED
-                        context.node_outputs[wn.node_id] = {
-                            "summary": "Skipped because execution budget was exhausted",
-                            "skip_reason": "execution_budget_exhausted",
-                            "details": self._budget_stop_reason(),
-                        }
-                    self._mark_pending_nodes_as_skipped(
-                        graph=graph,
-                        context=context,
-                        reason=self._budget_stop_reason(),
-                    )
-                    return context
+                    break
                 wave_nodes.append(node)
-
-            for node in wave_nodes:
                 node.status = TaskNodeStatus.RUNNING
                 request_message = AgentMessage(
                     run_id=context.run_id,
@@ -120,32 +106,20 @@ class GraphExecutor:
                 if test_started_event is not None:
                     await self._publish(test_started_event)
 
-            async def _execute_node(node):
-                try:
-                    output = await self.skill_executor.execute(
-                        node.skill_name,
-                        SkillInput(
-                            run_id=context.run_id,
-                            payload=node.input_payload,
-                            context={
-                                **context_snapshot,
-                                "current_node_id": node.node_id,
-                            },
-                        ),
-                    )
-                    return node, output, None
-                except BaseException as exc:  # pragma: no cover - defensive guard
-                    return node, None, exc
+            async def _execute_node(node: TaskNode) -> tuple[TaskNode, SkillOutput]:
+                output = await self.skill_executor.execute(
+                    node.skill_name,
+                    SkillInput(
+                        run_id=context.run_id,
+                        payload=node.input_payload,
+                        context={**context_snapshot, "current_node_id": node.node_id},
+                    ),
+                )
+                return node, output
 
-            tasks = [asyncio.create_task(_execute_node(node)) for node in ready_nodes]
-
+            tasks = [asyncio.create_task(_execute_node(node)) for node in wave_nodes]
             for finished_task in asyncio.as_completed(tasks):
-                node, output, exc = await finished_task
-                if exc is not None:
-                    output = self.skill_executor.create_error_output(
-                        error=str(exc),
-                        summary=f"Node {node.node_id} raised unexpected exception: {exc!r}",
-                    )
+                node, output = await finished_task
                 if output.success:
                     node.status = TaskNodeStatus.DONE
                     completed.add(node.node_id)
@@ -200,6 +174,7 @@ class GraphExecutor:
                 node.status = TaskNodeStatus.FAILED
                 failed.add(node.node_id)
                 context.node_outputs[node.node_id] = {
+                    **output.data,
                     "error": output.error,
                     "summary": output.summary,
                 }
@@ -247,6 +222,12 @@ class GraphExecutor:
                 )
                 if domain_event is not None:
                     await self._publish(domain_event)
+                recovery = context.recovery_for(node.node_id)
+                if recovery is not None:
+                    # 保留原始失败记录供回放，下游使用已成功的恢复结果。
+                    failed.discard(node.node_id)
+                    completed.add(node.node_id)
+                    context.shared_state[node.node_id] = {"summary": recovery.summary, **recovery.output_data}
 
         return context
 
@@ -258,14 +239,14 @@ class GraphExecutor:
         failed: set[str],
         skipped_recorded: set[str],
     ) -> None:
+        blocked = failed | {node.node_id for node in graph.nodes if node.status == TaskNodeStatus.SKIPPED}
         for node in graph.nodes:
             if node.status != TaskNodeStatus.SKIPPED or node.node_id in skipped_recorded:
                 continue
-            failed_dependencies = [dep for dep in node.dependencies if dep in failed]
-            payload = {
+            payload = context.node_outputs.get(node.node_id) or {
                 "summary": "Skipped because one or more dependencies failed",
                 "skip_reason": "dependency_failed",
-                "failed_dependencies": failed_dependencies,
+                "failed_dependencies": [dep for dep in node.dependencies if dep in blocked],
             }
             context.node_outputs[node.node_id] = payload
             context.agent_messages.append(
@@ -301,10 +282,10 @@ class GraphExecutor:
             )
 
     async def _publish(self, event: V3Event) -> None:
+        if self.budget is not None and not self.budget.consume_event():
+            return
         if self.event_store is not None:
             self.event_store.append(event)
-        if self.budget is not None and self.budget.events_exhausted:
-            return
         if self.event_bus is not None:
             await self.event_bus.publish(event)
 
@@ -376,7 +357,7 @@ class GraphExecutor:
                     "summary": f"Tests passed: {output.get('executed_command') or 'pytest -q'}",
                 },
             )
-        if skill_name != "coding":
+        if skill_name != "coding" or output.get("changed_files") == []:
             return None
         return V3Event(
             run_id=run_id,
@@ -404,7 +385,7 @@ class GraphExecutor:
         summary: str,
         data: dict[str, object],
     ) -> V3Event | None:
-        if skill_name != "test_runner":
+        if skill_name != "test_runner" or data.get("failure_type") in {"command_blocked", "timeout", "no_tests_collected"}:
             return None
         return V3Event(
             run_id=run_id,

@@ -6,7 +6,7 @@ import os
 import shutil
 import sqlite3
 import threading
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -226,4 +226,4 @@ class SQLiteDB:
     @staticmethod
     def now() -> str:
         """返回 UTC 时间戳字符串。"""
-        return datetime.now(UTC).isoformat()
+        return datetime.now(timezone.utc).isoformat()

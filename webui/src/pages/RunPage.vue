@@ -41,22 +41,22 @@
       </div>
       <div>
         <label>Max Steps</label>
-        <input v-model.number="form.max_steps" type="number" min="1" max="20" />
+        <input v-model.number="form.max_steps" type="number" min="1" :max="stepLimit" />
         <p class="muted" style="margin: 6px 0 0">
           {{
             form.version === "v2"
               ? "v2：用于限制中心化多智能体委派与重规划步数，避免协作链过长。"
               : form.version === "v3"
-                ? "v3：当前主要由 graph、execution kernel 与 basic trigger 收敛，max_steps 主要保留给统一接口兼容。"
+                ? "v3 的图节点、触发器和后续任务共享步数上限。需要自动修复时，请为后续任务预留步数。"
                 : "v1：用于限制单 Agent 主循环步数，建议先从 3~8 步开始。"
           }}
         </p>
       </div>
       <div>
         <label>运行超时（秒）</label>
-        <input v-model.number="form.run_timeout_seconds" type="number" min="10" max="1800" />
+        <input v-model.number="form.run_timeout_seconds" type="number" min="1" max="1800" />
         <p class="muted" style="margin: 6px 0 0">
-          超时后系统会主动结束本次运行，避免复杂任务长时间阻塞。
+          系统会在调度下一步前检查超时，已启动的工具可能仍在运行。
         </p>
       </div>
     </div>
@@ -516,7 +516,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import JsonBlock from "../components/JsonBlock.vue";
 import { listRagCollections, runAgent, runV3RecoveryDemo } from "../api";
@@ -667,8 +667,18 @@ function planningNodes(planning) {
   return Array.isArray(nodes) ? nodes : [];
 }
 
+const stepLimit = computed(() => (form.version === "v3" ? 100 : 20));
+
 async function submitRun() {
   error.value = "";
+  if (!Number.isInteger(form.max_steps) || form.max_steps < 1 || form.max_steps > stepLimit.value) {
+    error.value = `请为 ${form.version} 设置 1 到 ${stepLimit.value} 之间的整数步数。`;
+    return;
+  }
+  if (!Number.isInteger(form.run_timeout_seconds) || form.run_timeout_seconds < 1 || form.run_timeout_seconds > 1800) {
+    error.value = "运行超时需要填写 1 到 1800 之间的整数秒数。";
+    return;
+  }
   v1Result.value = null;
   v3Result.value = null;
   loading.value = true;

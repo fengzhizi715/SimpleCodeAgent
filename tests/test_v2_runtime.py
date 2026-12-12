@@ -851,3 +851,142 @@ def test_v2_runtime_rejects_rag_id_that_collapses_to_default(tmp_path: Path) -> 
             max_steps=1,
             rag_id="@@@",
         )
+
+
+class BoundaryAgent(AgentBase):
+    """模拟测试失败、角色异常和重新规划，记录实际收到的任务。"""
+
+    def __init__(self, name: str, *, retries: int = 1, mode: str = "retry") -> None:
+        super().__init__(AgentSpec(agent_id=name, role=name, description=name))
+        self.calls: list[AgentTask] = []
+        self.retries = retries
+        self.mode = mode
+
+    def run(
+        self,
+        *,
+        task: AgentTask,
+        workspace: SharedWorkspace,
+        context: AgentContext,
+        prompt_context: dict[str, object],
+    ) -> AgentResult:
+        self.calls.append(task)
+        result = AgentResult(
+            task_id=task.task_id,
+            agent_id=self.spec.agent_id,
+            status="completed",
+            summary="ok",
+            usage=RunUsage(total_tokens=1),
+            metrics=RunMetrics(llm_call_count=1),
+        )
+        if self.spec.agent_id == "planner":
+            step = PlanStep(title="验证", type="testing", suggested_agent="tester", max_retries=self.retries)
+            result.output_data["plan"] = Plan(steps=[step]).model_dump()
+        elif self.spec.agent_id == "tester":
+            if self.mode == "exception":
+                raise RuntimeError("tester offline")
+            if self.mode == "invalid":
+                return result
+            result.status = "completed" if self.mode == "contradictory" else "retryable"
+            report = TestReport(status="failed", executed_command="pytest", summary="assertion failed")
+            result.output_data["test_report"] = report.model_dump()
+        return result
+
+
+@pytest.mark.parametrize("enabled,retries,expected", [(False, 1, 0), (True, 0, 0), (True, 1, 1)])
+def test_v2_feedback_respects_policy_and_persists_failure(
+    tmp_path: Path,
+    enabled: bool,
+    retries: int,
+    expected: int,
+) -> None:
+    registry = AgentRegistry()
+    planner = BoundaryAgent("planner", retries=retries)
+    coder = BoundaryAgent("coder")
+    tester = BoundaryAgent("tester")
+    for agent in (planner, coder, tester):
+        registry.register(agent)
+    runtime = OrchestratorRuntime(registry=registry, trace_repository=SQLiteTraceRepository(SQLiteDB()))
+    result = runtime.run(
+        provider=DummyProvider(),
+        model="test",
+        task="检查测试",
+        session_id="test",
+        tool_registry=ToolRegistry(tmp_path),
+        workspace_root=tmp_path,
+        max_steps=5,
+        max_replans=0,
+        enabled_agents=["tester", "coder"] if enabled else ["tester"],
+    )
+    assert result.status == "failed"
+    assert len(coder.calls) == expected
+    assert len(tester.calls) == 1 + expected
+    assert result.usage.total_tokens == result.metrics.llm_call_count == 2 + expected * 2
+    replay = runtime.get_run_replay(result.run_id)
+    step = replay["workspace"]["current_plan"]["steps"][0]
+    assert step["status"] == "failed" and step["retry_count"] == expected
+
+
+@pytest.mark.parametrize("mode", ["exception", "invalid", "contradictory"])
+def test_v2_delegation_error_is_auditable_and_replan_preserves_disabled_rag(tmp_path: Path, mode: str) -> None:
+    registry = AgentRegistry()
+    planner = BoundaryAgent("planner")
+    registry.register(planner)
+    registry.register(BoundaryAgent("tester", mode=mode))
+    runtime = OrchestratorRuntime(registry=registry, trace_repository=SQLiteTraceRepository(SQLiteDB()))
+    result = runtime.run(
+        provider=DummyProvider(),
+        model="test",
+        task="检查",
+        session_id="test",
+        tool_registry=ToolRegistry(tmp_path),
+        workspace_root=tmp_path,
+        use_rag=False,
+    )
+    assert result.status == "failed"
+    assert result.trace[-1].event_type == "run_failed"
+    assert len(planner.calls) == 2
+    assert planner.calls[-1].input_data["rag_enabled"] is False
+    assert "rag_id" not in planner.calls[-1].input_data
+    assert result.usage.total_tokens >= 2
+    replay = runtime.get_run_replay(result.run_id)
+    assert replay["run"]["status"] == "failed"
+    assert replay["workspace"]["latest_test_result"]["status"] == "blocked"
+    assert all(d["status"] == "failed" for d in replay["delegations"] if d["target_agent"] == "tester")
+
+
+def test_v2_filters_actual_executor_and_rejects_empty_plan(tmp_path: Path) -> None:
+    registry = AgentRegistry()
+    registry.register(BoundaryAgent("planner"))
+    registry.register(BoundaryAgent("tester"))
+    runtime = OrchestratorRuntime(registry=registry, trace_repository=SQLiteTraceRepository(SQLiteDB()))
+    plan = Plan(
+        steps=[
+            PlanStep(title="隐式编码"),
+            PlanStep(title="外部编码", type="coding", executor="external", suggested_agent="coder"),
+        ]
+    )
+    filtered = runtime._filter_plan_by_enabled_agents(plan=plan, enabled_agents={"tester"})
+    assert not filtered.steps
+    result = runtime.run(
+        provider=DummyProvider(),
+        model="test",
+        task="检查",
+        session_id="test",
+        tool_registry=ToolRegistry(tmp_path),
+        workspace_root=tmp_path,
+        enabled_agents=[],
+    )
+    assert result.status == "failed"
+    assert result.step_count == 0
+
+
+def test_v2_snapshot_ignores_symlinks_outside_workspace(tmp_path: Path) -> None:
+    from app.v2.agent_impls.workspace_diff import snapshot_workspace
+
+    root = tmp_path / "work"
+    root.mkdir()
+    (tmp_path / "other.txt").write_text("other project", encoding="utf-8")
+    (root / "link.txt").symlink_to(tmp_path / "other.txt")
+    (root / "source.py").write_text("ok", encoding="utf-8")
+    assert snapshot_workspace(root) == {"source.py": "ok"}

@@ -13,9 +13,8 @@ Does NOT allow:
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
-from uuid import uuid4
 
 from app.v3.contracts.expansion_contracts import (
     ExpansionRequest,
@@ -141,7 +140,7 @@ class DynamicExpansion:
 
         result = self._apply_expansion(request)
         request.status = ExpansionStatus.APPLIED if result.success else ExpansionStatus.FAILED
-        request.applied_at = datetime.now(UTC)
+        request.applied_at = datetime.now(timezone.utc)
         return result
 
     def reject(self, request_id: str, reason: str) -> ExpansionRequest | None:

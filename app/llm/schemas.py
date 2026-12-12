@@ -9,3 +9,13 @@ from app.contracts.run import RunResult as ChatResponse
 from app.contracts.run import RunUsage as ChatUsage
 from app.contracts.tool import ToolCall as ChatToolCall
 from app.contracts.tool import ToolFunction as ChatToolFunction
+
+__all__ = [
+    "ChatMessage",
+    "ChatChoice",
+    "ChatRequest",
+    "ChatResponse",
+    "ChatUsage",
+    "ChatToolCall",
+    "ChatToolFunction",
+]

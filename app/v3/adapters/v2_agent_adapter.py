@@ -71,7 +71,7 @@ class V2AgentAdapter:
                 resolved_model_for_context = getattr(effective_provider, "model", "injected-provider")
 
             resolved_workspace_root = Path(
-                payload.get("workspace_root") or workspace_root or settings.workdir or "."
+                workspace_root or payload.get("workspace_root") or settings.workdir or "."
             ).expanduser().resolve()
             tool_registry = ToolRegistry(workspace_root=resolved_workspace_root)
             tool_registry.register_default_tools()
@@ -139,7 +139,7 @@ class V2AgentAdapter:
                 raise ValueError("Missing run_id for V2 external coder adapter.")
 
             resolved_workspace_root = Path(
-                payload.get("workspace_root") or workspace_root or settings.workdir or "."
+                workspace_root or payload.get("workspace_root") or settings.workdir or "."
             ).expanduser().resolve()
             tool_registry = ToolRegistry(workspace_root=resolved_workspace_root)
             tool_registry.register_default_tools()
@@ -237,13 +237,18 @@ def _build_latest_test_result(payload: dict[str, Any]) -> TestReport | None:
     raw = payload.get("latest_test_result")
     if not isinstance(raw, dict):
         return None
+    # TDD 传递 SkillOutput，直接委派也支持扁平的测试报告。
+    data = raw.get("data")
+    if isinstance(data, dict):
+        raw = {**data, **raw}
     executed_command = str(raw.get("executed_command") or "pytest -q").strip() or "pytest -q"
     summary = str(raw.get("summary") or raw.get("error") or "测试失败，需要修复。").strip()
-    failure_type = raw.get("failure_type")
+    failure_type = raw.get("failure_type") or raw.get("error")
+    logs = [str(raw[key]).strip()[-1500:] for key in ("stderr", "stdout", "error") if raw.get(key)]
     return TestReport(
         status="failed",
         executed_command=executed_command,
         summary=summary,
         failure_type=str(failure_type) if failure_type is not None else None,
-        key_logs=[str(raw.get("error") or "").strip()] if str(raw.get("error") or "").strip() else [],
+        key_logs=logs,
     )

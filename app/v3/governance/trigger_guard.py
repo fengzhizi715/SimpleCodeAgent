@@ -47,7 +47,7 @@ class TriggerGuard:
         ):
             return "cooldown"
         if rule.suppress_repeats:
-            resolved_dedupe_key = dedupe_key or f"source_event:{event.event_id}"
+            resolved_dedupe_key = dedupe_key or f"{rule.rule_id}:source_event:{event.event_id}"
             if (event.run_id, resolved_dedupe_key) in dedupe_keys_seen:
                 return "dedupe"
         return None
@@ -73,4 +73,4 @@ class TriggerGuard:
             cooldown_seconds=rule.cooldown_seconds,
         )
         if rule.suppress_repeats:
-            dedupe_keys_seen.add((event.run_id, dedupe_key or f"source_event:{event.event_id}"))
+            dedupe_keys_seen.add((event.run_id, dedupe_key or f"{rule.rule_id}:source_event:{event.event_id}"))

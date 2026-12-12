@@ -162,7 +162,7 @@ def build_execution_kernel(registry: SkillRegistry | None = None) -> ExecutionKe
     graph_executor = GraphExecutor(skill_executor=skill_executor)
     return ExecutionKernel(
         graph_executor=graph_executor,
-        validator=GraphValidator(),
+        validator=GraphValidator(skill_registry=skill_registry),
     )
 
 

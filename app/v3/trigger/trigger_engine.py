@@ -120,6 +120,12 @@ class TriggerEngine:
             )
             return
 
+        if self._budget is not None and (self._budget.steps_exhausted or self._budget.events_exhausted):
+            self._record_diagnostic_for_event(
+                event=event, status="skipped", skip_reason="budget_exhausted", metadata=self._budget.to_dict(),
+            )
+            return
+
         total_count = self._total_fired_count.get(run_id, 0)
         if total_count >= self._max_triggers_per_run:
             self._record_diagnostic_for_event(
@@ -135,7 +141,7 @@ class TriggerEngine:
             if self._total_fired_count.get(run_id, 0) >= self._max_triggers_per_run:
                 break
 
-            if self._budget is not None and self._budget.triggers_exhausted:
+            if self._budget is not None and self._budget.any_exhausted:
                 break
 
             if self._circuit_breaker.is_open(rule.rule_id):
@@ -179,6 +185,10 @@ class TriggerEngine:
                         run_id=event.run_id,
                         event_type=EventType.TRIGGER_SKIPPED.value,
                         source=rule.target_skill_name,
+                        parent_event_id=event.event_id,
+                        trigger_rule_id=rule.rule_id,
+                        execution_chain_id=self._resolve_execution_chain_id(event),
+                        trigger_depth=current_depth,
                         payload={
                             "trigger_rule_id": rule.rule_id,
                             "source_event_type": event.event_type,
@@ -196,6 +206,12 @@ class TriggerEngine:
                 continue
             payload = self._build_payload(rule.input_mapping, event)
             governance_metadata = self._build_governance_metadata(rule, event)
+            # 事件总线同步等待订阅者，必须在发布 skill_started 前占用次数并登记去重键。
+            if self._budget is not None:
+                self._budget.consume_trigger()
+                self._budget.consume_step()
+            self._total_fired_count[run_id] = self._total_fired_count.get(run_id, 0) + 1
+            self._mark_fired(rule, event)
             request_message = self._record_message(
                 AgentMessage(
                     run_id=event.run_id,
@@ -232,9 +248,6 @@ class TriggerEngine:
                 )
             )
 
-            if self._budget is not None:
-                self._budget.consume_trigger()
-
             output = await self.skill_executor.execute(
                 rule.target_skill_name,
                 SkillInput(
@@ -243,8 +256,6 @@ class TriggerEngine:
                     context={"source_event": event.model_dump(mode="json")},
                 ),
             )
-            self._total_fired_count[event.run_id] = self._total_fired_count.get(event.run_id, 0) + 1
-            self._mark_fired(rule, event)
 
             if output.success:
                 self._circuit_breaker.record_success(rule.rule_id)
@@ -409,6 +420,8 @@ class TriggerEngine:
         if self.execution_nodes is None:
             return
         output_data = dict(output.data)
+        if output.error:
+            output_data["error"] = output.error
         output_data["trigger_governance"] = self._build_governance_metadata(rule, event)
         self.execution_nodes.append(
             ExecutionNode(

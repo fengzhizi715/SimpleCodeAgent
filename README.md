@@ -284,6 +284,10 @@ http://localhost:5173
 .venv/bin/python scripts/run_cli.py "run tests and recover if needed" --version v3
 ```
 
+两个命令行入口 `scripts/run_cli.py` 和 `python -m app.main` 都会打印运行状态、运行 ID 和会话 ID。只有 `completed` 返回退出码 0。部分完成、执行失败和达到步数上限时会保留报告并返回 1，便于自动化脚本判断结果。
+
+省略预算参数时，CLI 的 V1 和 V2 默认使用 3 步、120 秒，V3 使用 100 步、600 秒。V3 图节点和自动恢复任务共享步数预算。选择工作目录时请使用可信项目，测试及构建命令会执行该项目中的代码。
+
 ### 指定工作目录
 
 ```bash

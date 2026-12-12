@@ -18,6 +18,7 @@ http://127.0.0.1:8000
 
 - `v1` 是单 Agent Runtime，只支持默认 RAG 知识库。
 - `v2` 是中心化多 Agent Runtime，支持运行级 Agent 配置、多 RAG、Reviewer 策略等。
+- `v3` 支持按目标生成任务图或提交显式任务图，使用 Skill 执行节点并按 Trigger 规则处理后续任务。
 - `/debug/*` 当前主要服务 WebUI、课程演示与本地调试，生产化前应增加鉴权与权限控制。
 
 ## 目录
@@ -32,9 +33,9 @@ http://127.0.0.1:8000
 
 ## 1. 运行 Agent
 
-### `POST /agent/run`
+### `POST /run`
 
-执行一次 Agent 任务。
+执行一次 Agent 任务。旧路径 `POST /agent/run` 继续可用。
 
 常用请求体：
 
@@ -53,9 +54,9 @@ http://127.0.0.1:8000
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `task` | string | 必填 | 用户目标 |
-| `version` | `v1` / `v2` | `v1` | 运行版本 |
-| `session_id` | string | 自动生成 | 会话 ID；会按项目派生 |
+| `task` | string | 必填，V3 提供 `graph` 时可省略 | 用户目标 |
+| `version` | `v1` / `v2` / `v3` | `v1` | 运行版本 |
+| `session_id` | string | 自动生成 | V1 和 V2 按项目派生会话 ID，V3 沿用传入的会话 ID |
 | `workdir` | string | 配置默认值 | 目标项目目录 |
 | `project_root` | string | null | 历史兼容字段，等价于 `workdir` |
 | `model` | string | `LLM_MODEL` | 覆盖模型名 |
@@ -65,9 +66,13 @@ http://127.0.0.1:8000
 | `system_prompt` | string | `You are a helpful assistant.` | v1 系统提示词 |
 | `temperature` | number | `0.0` | 采样温度 |
 | `reasoning_mode` | `default` / `low` / `medium` / `high` | `default` | 推理模式标记 |
-| `max_steps` | integer | `3` | 最大执行步数，范围 `1-20` |
-| `run_timeout_seconds` | integer | `120` | 单次运行超时时间，范围 `1-1800` |
+| `max_steps` | integer | V1/V2 为 3，V3 为 100 | V1/V2 接受 1 到 20，V3 接受 1 到 100 |
+| `run_timeout_seconds` | integer | V1/V2 为 120，V3 为 600 | 调度时限，范围为 1 到 1800 秒。已启动的工具可能仍在执行 |
 | `include_trace` | boolean | `false` | 是否在响应中附带 trace |
+
+V3 可用 `graph` 提交包含 `graph_id`、`run_id` 和非空 `nodes` 的图。节点需要唯一的 `node_id`、已启用的 `skill_name` 和无环依赖。使用 `plan_only=true` 可在执行前检查计划和分层。响应的 `status` 为 `planned`，`step_count` 表示计划节点数。
+
+执行后请读取 `status` 和 `report`。HTTP 200 表示请求处理成功，实际任务可能只完成了部分节点。V3 主图、触发任务和调度任务共享步数预算，跳过的节点会保留原因。WebUI 初始表单显式提交 8 步和 180 秒。
 
 V2 专属字段：
 
@@ -110,11 +115,11 @@ V2 专属字段：
   },
   "metrics": {
     "duration_seconds": 12.3,
-    "llm_calls": 1,
-    "tool_calls": 3,
-    "tool_errors": 0,
-    "memory_writes": 0,
-    "fallbacks": 0
+    "llm_call_count": 1,
+    "tool_call_count": 3,
+    "tool_error_count": 0,
+    "memory_write_count": 0,
+    "fallback_count": 0
   },
   "trace": []
 }
@@ -124,8 +129,8 @@ V2 专属字段：
 
 - `v1` 不支持 `rag_ids`。
 - `v1` 只支持默认知识库 `default`。
-- 如果未传 `model`，需要配置 `LLM_MODEL`。
-- 如果未传鉴权字段，需要配置 `LLM_API_KEY` 或 `LLM_SERVICE_TOKEN`。
+- 调用模型时需要指定 `model` 或配置 `LLM_MODEL`，鉴权字段未提供时使用环境中的 `LLM_API_KEY` 或 `LLM_SERVICE_TOKEN`。
+- V3 规则规划和纯本地测试可在没有模型凭据时运行。若进入需要模型的编码步骤，后端不可用时会记录失败。
 
 ## 2. 健康检查与配置
 
@@ -164,7 +169,7 @@ V2 专属字段：
 
 ### `GET /debug/traces/{run_id}`
 
-按 `run_id` 查询 Trace 时间线。v1/v2 顶层 run 都可使用。
+按 `run_id` 查询 Trace 时间线，三个版本均支持。V1 计划的顶层运行记录总体结果，子步骤可通过下方的根运行查询一起查看。
 
 响应：
 

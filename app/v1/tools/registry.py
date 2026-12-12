@@ -80,6 +80,14 @@ class ToolRegistry:
         """根据工具名获取已注册工具。"""
         return self._tools.get(tool_name)
 
+    def without(self, *tool_names: str) -> ToolRegistry:
+        """生成本次调用的受限工具集，不改动原注册表。"""
+        registry = ToolRegistry(self.workspace_root)
+        for name, tool in self._tools.items():
+            if name not in tool_names:
+                registry.register(tool)
+        return registry
+
     def execute_tool(
         self,
         *,

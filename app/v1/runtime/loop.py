@@ -152,6 +152,7 @@ class AgentLoop:
                 )
                 state.llm_call_count += 1
                 result = self.executor.execute(context, state)
+                state.add_usage(result.usage)
                 if not result.choices:
                     return self._build_fallback_final_result(
                         context=context,
@@ -240,6 +241,7 @@ class AgentLoop:
                             "status": state.status,
                             "final_output": final_output,
                             "reasoning_mode": reasoning_mode,
+                            "usage": state.usage,
                             "metrics": self._build_metrics(state, started_at),
                             "trace": list(state.trace_events),
                         }
@@ -275,7 +277,13 @@ class AgentLoop:
         root_run_id: str | None = None,
     ) -> RunResult:
         """先规划，再顺序执行步骤并汇总结果。"""
-        return self.plan_executor.run_with_plan(
+        plan_id = root_run_id or str(uuid4())
+        memory = session_memory or SessionMemory(SQLiteMemoryRepository())
+        started = make_trace_event(
+            run_id=plan_id, root_run_id=plan_id, session_id=session_id,
+            event_type="run_started", message="Plan started.", payload={"task": task},
+        )
+        result = self.plan_executor.run_with_plan(
             provider=provider,
             model=model,
             task=task,
@@ -286,11 +294,31 @@ class AgentLoop:
             max_steps=max_steps,
             run_timeout_seconds=run_timeout_seconds,
             tool_registry=tool_registry,
-            session_memory=session_memory,
+            session_memory=memory,
             summary_memory=summary_memory,
             planner=planner,
-            root_run_id=root_run_id,
+            root_run_id=plan_id,
         )
+        if not result.plan:
+            return result
+
+        # 计划可能在某个子步骤成功后因缺少实际工具结果而失败。单独保存计划终态。
+        success = result.status in {"completed", "partial_completed"}
+        finished = make_trace_event(
+            run_id=plan_id, root_run_id=plan_id, session_id=session_id,
+            event_type="run_finished" if success else "run_failed",
+            message="Plan finished." if success else result.final_output,
+            payload={"status": result.status, "step_count": result.step_count, "last_step_run_id": result.run_id},
+        )
+        trace = [started, finished]
+        planned = result.model_copy(update={"run_id": plan_id, "trace": trace})
+        repository = memory.repository
+        if hasattr(repository, "save_run"):
+            repository.save_run(planned, task, workdir=str(tool_registry.workspace_root) if tool_registry else None)
+        if hasattr(repository, "save_trace_events"):
+            repository.save_trace_events(plan_id, trace)
+        JsonlTraceRecorder(run_id=plan_id).record_many(trace)
+        return planned
 
     def _build_fallback_final_result(
         self,
@@ -334,6 +362,7 @@ class AgentLoop:
             step_count=state.step_count,
             status=status,
             final_output=message,
+            usage=state.usage,
             metrics=self._build_metrics(state, started_at),
             trace=list(state.trace_events),
         )
@@ -491,6 +520,7 @@ class AgentLoop:
                     "step_count": state.step_count,
                     "status": state.status,
                     "final_output": state.final_output,
+                    "usage": state.usage,
                     "reasoning_mode": reasoning_mode,
                     "choices": [
                         RunChoice(

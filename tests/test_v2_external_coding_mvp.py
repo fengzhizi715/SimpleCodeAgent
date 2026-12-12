@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import shlex
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 from app.contracts.agent import AgentTask, SharedWorkspace
 from app.contracts.message import ChatMessage
@@ -75,6 +77,29 @@ def test_external_coding_agent_builds_command_from_templates(tmp_path: Path) -> 
     )
     assert result.status == "completed"
     assert result.output_data["selected_command_source"] == "template"
+
+
+def test_cli_permission_is_scoped_to_external_coder(tmp_path: Path) -> None:
+    context = _make_context(tmp_path)
+    cli = tmp_path / "codex"
+    cli.touch(mode=0o700)
+    policy = {"enabled": True, "codex_cli_path": str(cli)}
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+        result = ExternalCodingAgent().run(
+            task=AgentTask(
+                session_id="s1", run_id="r1", step_type="coding", target_agent="external_coder", goal="fix"
+            ),
+            workspace=SharedWorkspace(session_id="s1", run_id="r1", user_goal="fix"),
+            context=context,
+            prompt_context={"orchestrator_context": {"policy": {"external_coding": policy}}},
+        )
+        assert result.status == "completed"
+        assert run.call_args.args[0][0] == str(cli.resolve())
+        ordinary = context.tool_registry.execute_tool(
+            tool_name="shell_run", arguments={"command": result.output_data["selected_command"]}
+        )
+        assert ordinary.is_error
+        run.assert_called_once()
 
 
 def test_external_coding_agent_can_execute_raw_command_when_allowed(tmp_path: Path) -> None:

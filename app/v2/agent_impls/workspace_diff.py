@@ -89,9 +89,9 @@ def snapshot_workspace(workspace_root: Path) -> dict[str, str]:
     if not workspace_root.exists():
         return snapshot
     for path in workspace_root.rglob("*"):
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             continue
-        if any(part in IGNORED_DIR_NAMES for part in path.parts):
+        if any(part in IGNORED_DIR_NAMES for part in path.relative_to(workspace_root).parts):
             continue
         if not is_text_candidate(path):
             continue

@@ -25,7 +25,7 @@ def _quote_template_arg(arg: str) -> str:
     return shlex.quote(arg)
 
 
-def _resolve_external_binary(agent_key: str, policy: dict[str, object] | None) -> str:
+def resolve_external_binary(agent_key: str, policy: dict[str, object] | None) -> str:
     """Resolve Codex/Cursor binary: explicit path → env → PATH → default name."""
     policy = policy or {}
     if agent_key == "cursor_cli":
@@ -55,7 +55,7 @@ def _resolve_external_binary(agent_key: str, policy: dict[str, object] | None) -
 
 def _inject_resolved_executable(template: str, agent_key: str, policy: dict[str, object] | None) -> str:
     """Replace the leading CLI token (cursor-agent / cursor / codex) with the resolved absolute path when applicable."""
-    resolved = _resolve_external_binary(agent_key, policy)
+    resolved = resolve_external_binary(agent_key, policy)
     lead_ws_len = len(template) - len(template.lstrip())
     lead_ws = template[:lead_ws_len]
     rest = template[lead_ws_len:]

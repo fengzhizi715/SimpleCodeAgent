@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 from uuid import uuid4
@@ -29,7 +29,7 @@ class Snapshot(BaseModel):
     label: str = ""
     description: str = ""
 
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     workspace_metadata: dict[str, Any] = Field(default_factory=dict)
     execution_state: dict[str, Any] = Field(default_factory=dict)

@@ -6,18 +6,17 @@ Single-process, interpretable semantics only.
 
 from __future__ import annotations
 
-import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import uuid4
 
-from app.v3.contracts.agent_message_contracts import AgentMessage, AgentMessageType
+from app.v3.contracts.agent_message_contracts import AgentMessage
 from app.v3.contracts.event_contracts import EventType, V3Event
 from app.v3.contracts.execution_contracts import ExecutionNode
 from app.v3.contracts.scheduler_contracts import ScheduledTask, TaskPriority, TaskStatus, TaskType
 from app.v3.contracts.skill_contracts import SkillInput
 from app.v3.events.event_bus import EventBus
 from app.v3.events.event_store import EventStore
+from app.v3.governance.execution_budget import ExecutionBudgetState
 from app.v3.runtime.skill_executor import SkillExecutor
 
 
@@ -36,6 +35,7 @@ class SchedulerRuntime:
         event_store: EventStore | None = None,
         execution_nodes: list[ExecutionNode] | None = None,
         messages: list[AgentMessage] | None = None,
+        budget: ExecutionBudgetState | None = None,
     ) -> None:
         self.skill_executor = skill_executor
         self.run_id = run_id
@@ -43,6 +43,7 @@ class SchedulerRuntime:
         self.event_store = event_store
         self.execution_nodes = execution_nodes
         self.messages = messages
+        self.budget = budget
 
         self._tasks: list[ScheduledTask] = []
         self._running = False
@@ -73,7 +74,7 @@ class SchedulerRuntime:
         priority: TaskPriority = TaskPriority.NORMAL,
         metadata: dict[str, Any] | None = None,
     ) -> ScheduledTask:
-        schedule_at = datetime.now(UTC) + timedelta(seconds=delay_seconds)
+        schedule_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
         task = ScheduledTask(
             run_id=self.run_id,
             task_type=TaskType.DELAYED,
@@ -147,7 +148,7 @@ class SchedulerRuntime:
         if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
             return False
         task.status = TaskStatus.CANCELLED
-        task.cancelled_at = datetime.now(UTC)
+        task.cancelled_at = datetime.now(timezone.utc)
         return True
 
     async def tick(self) -> list[ScheduledTask]:
@@ -200,8 +201,13 @@ class SchedulerRuntime:
         if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
             return None
 
+        if self.budget is not None:
+            if self.budget.runtime_exhausted or self.budget.events_exhausted or not self.budget.consume_step():
+                task.last_error = "; ".join(self.budget.get_exhaustion_reasons())
+                self.cancel_task(task.task_id)
+                return None
         task.status = TaskStatus.RUNNING
-        task.started_at = datetime.now(UTC)
+        task.started_at = datetime.now(timezone.utc)
 
         await self._publish_event(
             V3Event(
@@ -232,7 +238,7 @@ class SchedulerRuntime:
                 ),
             )
 
-            task.completed_at = datetime.now(UTC)
+            task.completed_at = datetime.now(timezone.utc)
 
             if output.success:
                 task.status = TaskStatus.COMPLETED
@@ -240,7 +246,7 @@ class SchedulerRuntime:
 
                 if task.can_repeat and task.interval_seconds is not None:
                     task.status = TaskStatus.SCHEDULED
-                    task.schedule_at = datetime.now(UTC) + timedelta(seconds=task.interval_seconds)
+                    task.schedule_at = datetime.now(timezone.utc) + timedelta(seconds=task.interval_seconds)
                     task.started_at = None
                     task.completed_at = None
             else:
@@ -288,11 +294,13 @@ class SchedulerRuntime:
 
         except Exception as e:
             task.status = TaskStatus.FAILED
-            task.completed_at = datetime.now(UTC)
+            task.completed_at = datetime.now(timezone.utc)
             task.last_error = str(e)
             return None
 
     async def _publish_event(self, event: V3Event) -> None:
+        if self.budget is not None and not self.budget.consume_event():
+            return
         if self.event_store is not None:
             self.event_store.append(event)
         if self.event_bus is not None:

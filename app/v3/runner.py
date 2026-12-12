@@ -16,17 +16,17 @@ from app.v3.audit.audit_store import AuditLogStore
 from app.v3.autonomy.autonomy_runtime import AutonomyRuntime
 from app.v3.contracts.agent_message_contracts import AgentMessage, AgentMessageType
 from app.v3.contracts.autonomy_contracts import AutonomyPolicy
+from app.v3.contracts.event_contracts import EventType, V3Event
 from app.v3.contracts.execution_contracts import ExecutionNode, ExecutionReport, TriggerDiagnostic
 from app.v3.contracts.graph_contracts import GraphInspection, TaskGraph, TaskNode
 from app.v3.contracts.messaging_contracts import MessagePolicy
-from app.v3.contracts.planning_contracts import PlanningResult
+from app.v3.contracts.planning_contracts import PlanningResult, RecoveryStrategy
 from app.v3.contracts.scheduler_contracts import TaskPriority, TaskType
 from app.v3.contracts.skill_contracts import SkillInput
 from app.v3.contracts.snapshot_contracts import WorkspaceSnapshotMetadata
 from app.v3.contracts.trigger_contracts import TriggerRule
 from app.v3.events.event_bus import EventBus
 from app.v3.events.event_store import EventStore
-from app.v3.graph.graph_builder import GraphBuilder
 from app.v3.graph.graph_validator import GraphValidator
 from app.v3.governance.circuit_breaker import CircuitBreakerManager
 from app.v3.governance.execution_budget import ExecutionBudgetState
@@ -38,7 +38,7 @@ from app.v3.runtime.messaging import RuntimeMessaging
 from app.v3.runtime.skill_executor import SkillExecutor
 from app.v3.runtime.snapshot import SnapshotManager
 from app.v3.scheduler.scheduler_runtime import SchedulerRuntime
-from app.v3.trace import attach_trace_collector
+from app.v3.trace import attach_trace_collector, event_to_trace
 from app.v3.trigger.trigger_engine import HitCallback, TriggerEngine
 from app.v3.trigger.trigger_registry import TriggerRegistry
 from app.v3.skills.registry import SkillRegistry
@@ -65,9 +65,9 @@ async def run_v3(
     max_trigger_depth: int = 5,
     hit_callback: HitCallback | None = None,
     trigger_rule_enabled_overrides: dict[str, bool] | None = None,
-    max_steps: int = 100,
+    max_steps: int | None = None,
     max_events: int = 200,
-    max_runtime_seconds: float = 600.0,
+    max_runtime_seconds: float | None = None,
     max_autonomy_tasks_per_run: int = 10,
     max_consecutive_rule_hits: int = 5,
     circuit_breaker_threshold: int = 3,
@@ -87,10 +87,10 @@ async def run_v3(
     audit_store = AuditLogStore()
     budget = ExecutionBudgetState(
         run_id="",
-        max_steps=max_steps,
+        max_steps=ExecutionBudgetState.max_steps if max_steps is None else max_steps,
         max_events=max_events,
         max_trigger_count=max_triggers_per_run,
-        max_runtime_seconds=max_runtime_seconds,
+        max_runtime_seconds=ExecutionBudgetState.max_runtime_seconds if max_runtime_seconds is None else max_runtime_seconds,
     )
     propagation = PropagationState(
         run_id="",
@@ -107,7 +107,7 @@ async def run_v3(
         model=model,
         planning_mode=planning_mode,
     )
-    skill_executor = SkillExecutor(skill_registry)
+    skill_executor = SkillExecutor(skill_registry, workspace_root=resolved_workdir)
     graph_executor = GraphExecutor(
         skill_executor,
         event_bus=event_bus,
@@ -157,18 +157,21 @@ async def run_v3(
             planning_result = planning_result.model_copy(update={"graph": resolved_graph})
     budget.run_id = resolved_graph.run_id
     propagation.run_id = resolved_graph.run_id
-    if planning_result is not None:
-        inspection = build_graph_inspection(planning_result.graph, skill_registry=skill_registry)
-    elif graph is not None:
-        inspection = build_graph_inspection(graph, skill_registry=skill_registry)
+    inspection = build_graph_inspection(resolved_graph, skill_registry=skill_registry)
 
     effective_trigger_rules = _apply_trigger_rule_enabled_overrides(
-        trigger_rules or planned_trigger_rules,
+        planned_trigger_rules if trigger_rules is None else trigger_rules,
         trigger_rule_enabled_overrides,
     )
     if planning_result is not None:
+        recovery_enabled = any(
+            rule.enabled and rule.event_type == EventType.TEST_FAILED.value for rule in effective_trigger_rules
+        )
         planning_result = planning_result.model_copy(
-            update={"trigger_rules": list(effective_trigger_rules)}
+            update={
+                "trigger_rules": list(effective_trigger_rules),
+                "recovery_strategy": planning_result.recovery_strategy if recovery_enabled else RecoveryStrategy.NONE,
+            }
         )
     if plan_only:
         return {
@@ -211,6 +214,8 @@ async def run_v3(
             policies=_normalize_autonomy_policies(autonomy_policies),
         )
 
+    # 执行状态只属于本次运行，保留调用方和 inspection 中的原始计划。
+    resolved_graph = resolved_graph.model_copy(deep=True)
     context = await kernel.run_graph(
         resolved_graph,
         initial_shared_state={
@@ -238,6 +243,7 @@ async def run_v3(
             agent_messages.append(delivered_message)
     scheduler_runtime = await _run_scheduler_runtime(
         run_id=resolved_graph.run_id,
+        budget=budget,
         phase2_features=phase2_config,
         skill_executor=skill_executor,
         event_bus=event_bus,
@@ -246,6 +252,14 @@ async def run_v3(
         messages=agent_messages,
     )
     report = context.to_report(resolved_graph)
+    # 预算耗尽时仍需持久化终态，避免再次发布事件导致触发器执行。
+    if not any(item.event_type == EventType.GRAPH_FINISHED.value for item in trace_events):
+        trace_events.append(event_to_trace(V3Event(
+            run_id=report.run_id,
+            event_type=EventType.GRAPH_FINISHED.value,
+            source="execution_kernel",
+            payload=report.model_dump(mode="json"),
+        )))
     snapshot_manager = _capture_phase2_snapshots(
         run_id=resolved_graph.run_id,
         workdir=resolved_workdir,
@@ -254,6 +268,9 @@ async def run_v3(
         event_store=event_store,
         trigger_execution_nodes=trigger_execution_nodes,
     )
+    for event in trace_events:
+        event.session_id = session_id or report.run_id
+        event.root_run_id = report.run_id
     _persist_v3_trace(run_id=report.run_id, trace_events=trace_events)
     _persist_v3_run_metadata(
         report=report,
@@ -261,7 +278,7 @@ async def run_v3(
         workdir=resolved_workdir,
         session_id=session_id or report.run_id,
         model=model or "",
-        planning_tokens=planning_result.total_tokens if planning_result is not None else 0,
+        planning_tokens=planning_result.total_tokens if planning_result else 0,
     )
     return {
         "report": report,
@@ -516,7 +533,7 @@ def _persist_v3_trace(*, run_id: str, trace_events: list[TraceEvent]) -> None:
 
 def _persist_v3_run_metadata(
     *,
-    report,
+    report: ExecutionReport,
     task: str,
     workdir: str,
     session_id: str,
@@ -548,8 +565,9 @@ def _persist_v3_run_metadata(
     child_prompt = int(child_tokens["prompt_tokens"]) if child_tokens else 0
     child_completion = int(child_tokens["completion_tokens"]) if child_tokens else 0
     child_total = int(child_tokens["total_tokens"]) if child_tokens else 0
-    total_prompt = planning_tokens + child_prompt
-    total_completion = child_completion
+    planning = report.shared_state.get("planning") or {}
+    total_prompt = int(planning.get("prompt_tokens", 0)) + child_prompt
+    total_completion = int(planning.get("completion_tokens", 0)) + child_completion
     total_all = planning_tokens + child_total
     db.execute(
         """
@@ -586,39 +604,6 @@ def _persist_v3_run_metadata(
             total_prompt,
             total_completion,
             total_all,
-            timestamp,
-            timestamp,
-        ),
-    )
-    db.execute(
-        """
-        INSERT INTO runs (
-            run_id, session_id, model, task, workdir, is_top_level, parent_run_id, status, step_count, final_output,
-            prompt_tokens, completion_tokens, total_tokens, created_at, updated_at, agent_version
-        )
-        VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, 0, 0, 0, ?, ?, 'v3')
-        ON CONFLICT(run_id) DO UPDATE SET
-            session_id = excluded.session_id,
-            model = excluded.model,
-            task = excluded.task,
-            workdir = excluded.workdir,
-            is_top_level = 1,
-            parent_run_id = NULL,
-            status = excluded.status,
-            step_count = excluded.step_count,
-            final_output = excluded.final_output,
-            agent_version = 'v3',
-            updated_at = excluded.updated_at
-        """,
-        (
-            report.run_id,
-            session_id,
-            model,
-            task,
-            workdir,
-            report.status.value,
-            len(report.execution_nodes),
-            report.model_dump_json(indent=2),
             timestamp,
             timestamp,
         ),
@@ -732,7 +717,7 @@ def _attach_autonomy_runtime(
 def _normalize_autonomy_policies(
     autonomy_policies: list[dict[str, Any]] | None,
 ) -> list[AutonomyPolicy]:
-    if not autonomy_policies:
+    if autonomy_policies is None:
         return [
             AutonomyPolicy(
                 policy_id="default_code_updated_follow_up",
@@ -826,6 +811,7 @@ def _build_runtime_messaging(
 async def _run_scheduler_runtime(
     *,
     run_id: str,
+    budget: ExecutionBudgetState,
     phase2_features: dict[str, Any],
     skill_executor: SkillExecutor,
     event_bus: EventBus,
@@ -843,6 +829,7 @@ async def _run_scheduler_runtime(
 
     scheduler = SchedulerRuntime(
         skill_executor=skill_executor,
+        budget=budget,
         run_id=run_id,
         event_bus=event_bus,
         event_store=event_store,

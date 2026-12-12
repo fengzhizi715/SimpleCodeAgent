@@ -99,12 +99,12 @@ class ExecutionContext(BaseModel):
         completed = [node.node_id for node in graph.nodes if node.status == TaskNodeStatus.DONE]
         failed = [node.node_id for node in graph.nodes if node.status == TaskNodeStatus.FAILED]
         skipped = [node.node_id for node in graph.nodes if node.status == TaskNodeStatus.SKIPPED]
-        recovered = self._collect_recovered_node_ids(failed)
+        recovered = [node_id for node_id in failed if self.recovery_for(node_id) is not None]
         unresolved_failed = [node_id for node_id in failed if node_id not in recovered]
 
         if unresolved_failed and not completed and not recovered:
             status = ExecutionStatus.FAILED
-        elif unresolved_failed or skipped:
+        elif unresolved_failed or skipped or any(node.status == "failed" for node in self.trigger_execution_nodes):
             status = ExecutionStatus.PARTIAL_COMPLETED
         else:
             status = ExecutionStatus.COMPLETED
@@ -137,21 +137,17 @@ class ExecutionContext(BaseModel):
             agent_messages=list(self.agent_messages),
         )
 
-    def _collect_recovered_node_ids(self, failed_node_ids: list[str]) -> list[str]:
-        if not failed_node_ids:
-            return []
-        recovered: list[str] = []
-        for node_id in failed_node_ids:
-            matched = any(
+    def recovery_for(self, node_id: str) -> ExecutionNode | None:
+        """调度和报告共用同一个恢复判定，普通后续任务不能使失败节点恢复。"""
+        for execution_node in self.trigger_execution_nodes:
+            if (
                 execution_node.kind == "trigger"
                 and execution_node.parent_node_id == node_id
                 and execution_node.status == "done"
                 and execution_node.recovery_on_success
-                for execution_node in self.trigger_execution_nodes
-            )
-            if matched:
-                recovered.append(node_id)
-        return recovered
+            ):
+                return execution_node
+        return None
 
     def _resolve_graph_execution_status(self, *, node_id: str, raw_status: str, recovered: list[str]) -> str:
         if raw_status == TaskNodeStatus.FAILED.value and node_id in recovered:

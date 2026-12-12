@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.contracts.message import ChatMessage
 from app.contracts.run import RunRequest, RunResult, RunUsage
-from app.contracts.tool import ToolCall, ToolFunction
+from app.contracts.tool import ToolCall
 from app.core.exceptions import AppError
 from app.core.logger import get_logger
 

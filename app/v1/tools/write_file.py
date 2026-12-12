@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from app.contracts.tool import ToolDefinition, ToolResult
-from app.v1.tools.base import Tool
+from app.v1.tools.base import Tool, validate_file_edit
 
 
 class WriteFileTool(Tool):
@@ -32,6 +32,9 @@ class WriteFileTool(Tool):
         )
 
     def execute(self, arguments: dict[str, object], tool_call_id: str) -> ToolResult:
+        error = validate_file_edit("write", arguments)
+        if error:
+            return self.error(tool_call_id=tool_call_id, message=error)
         raw_path = str(arguments.get("path", ""))
         content = str(arguments.get("content", ""))
         dry_run = bool(arguments.get("dry_run", False))

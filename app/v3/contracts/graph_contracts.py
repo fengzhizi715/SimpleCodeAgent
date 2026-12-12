@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class TaskNodeStatus(str, Enum):
@@ -38,6 +38,14 @@ class TaskGraph(BaseModel):
     graph_id: str
     run_id: str
     nodes: list[TaskNode]
+
+    @field_validator("run_id")
+    @classmethod
+    def validate_run_id(cls, value: str) -> str:
+        """运行标识会用于 JSONL 文件名，进入执行内核前校验。"""
+        if not value.strip() or any(char in value for char in ("/", "\\", "\x00")):
+            raise ValueError("run_id must be a non-empty identifier without path separators")
+        return value
 
 
 class GraphInspection(BaseModel):

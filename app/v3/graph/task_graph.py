@@ -10,24 +10,23 @@ class TaskGraphRuntime:
 
     def __init__(self, graph: TaskGraph) -> None:
         self.graph = graph
+        self.dependents: dict[str, list[TaskNode]] = {}
+        for node in graph.nodes:
+            for dependency in node.dependencies:
+                self.dependents.setdefault(dependency, []).append(node)
 
     def get_ready_nodes(self, completed: set[str], failed: set[str]) -> list[TaskNode]:
         """Return nodes whose dependencies are satisfied."""
-        ready: list[TaskNode] = []
-
-        for node in self.graph.nodes:
-            if node.node_id in completed or node.node_id in failed:
-                continue
-            if node.status in {TaskNodeStatus.RUNNING, TaskNodeStatus.DONE, TaskNodeStatus.FAILED}:
-                continue
-
-            failed_dependency = any(dep in failed for dep in node.dependencies)
-            if failed_dependency:
-                node.status = TaskNodeStatus.SKIPPED
-                continue
-
-            deps_done = all(dep in completed for dep in node.dependencies)
-            if deps_done:
-                ready.append(node)
-
-        return ready
+        # 沿依赖传播失败，节点的声明顺序不影响跳过结果。
+        blocked = list(failed)
+        while blocked:
+            for node in self.dependents.get(blocked.pop(), []):
+                if node.status == TaskNodeStatus.PENDING:
+                    node.status = TaskNodeStatus.SKIPPED
+                    blocked.append(node.node_id)
+        return [
+            node for node in self.graph.nodes
+            if node.status == TaskNodeStatus.PENDING
+            and node.node_id not in completed and node.node_id not in failed
+            and all(dep in completed for dep in node.dependencies)
+        ]

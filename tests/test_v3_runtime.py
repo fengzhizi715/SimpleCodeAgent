@@ -9,7 +9,6 @@ import time
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.api.routes.agent import (
@@ -2707,3 +2706,39 @@ def test_v3_trace_can_be_persisted_and_viewed_through_shared_trace_layer(tmp_pat
     assert loaded[0].event_type == "graph_started"
     assert "graph_started" in rendered
     assert f"run_id={run_id}" in rendered
+
+
+def test_llm_planner_none_disables_recovery_rules(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    provider = StaticPlanningProvider('{"goal_kind":"testing","recovery_strategy":"none"}')
+    result = asyncio.run(
+        run_v3(
+            goal="run tests",
+            workdir=str(tmp_path),
+            provider=provider,
+            model="test",
+            planning_mode="llm",
+            plan_only=True,
+        )
+    )
+    assert result["planning"].recovery_strategy == RecoveryStrategy.NONE
+    assert not result["planning"].trigger_rules
+
+
+def test_coding_receives_retrieval_context_without_mutating_analysis() -> None:
+    adapter = FakeV2CoderAdapter()
+    skill = build_default_skill_registry().get("coding")
+    skill.internal_agent_adapter = adapter
+    docs = {"matches": [{"content": "example"}]}
+    analysis = {"repo_profile": "python_pytest"}
+    output = asyncio.run(
+        skill.execute(
+            SkillInput(
+                run_id="test-docs",
+                context={"retrieve_docs": docs, "analyze_repo": analysis},
+            )
+        )
+    )
+    assert output.success
+    assert adapter.calls[0]["analysis_context"]["docs_context"] == docs
+    assert "docs_context" not in analysis

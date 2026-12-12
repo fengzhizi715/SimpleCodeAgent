@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.v3.adapters.v1_tool_adapter import V1ToolAdapter
-from app.v3.contracts.skill_contracts import SkillInput, SkillOutput
+from app.v3.contracts.skill_contracts import SkillInput, SkillOutput, SkillSpec
 from app.v3.skills.base import Skill
 from app.v3.skills.builtin.project_profile import inspect_workspace
 
@@ -13,7 +13,9 @@ from app.v3.skills.builtin.project_profile import inspect_workspace
 class TestRunnerSkill(Skill):
     """Run a controlled verification command through the V1 shell adapter."""
 
-    def __init__(self, spec, shell_adapter: V1ToolAdapter) -> None:
+    __test__ = False
+
+    def __init__(self, spec: SkillSpec, shell_adapter: V1ToolAdapter) -> None:
         super().__init__(spec)
         self.shell_adapter = shell_adapter
 
@@ -31,8 +33,6 @@ class TestRunnerSkill(Skill):
         ok = bool(result.get("ok"))
         stdout = str(result.get("stdout") or "")
         stderr = str(result.get("stderr") or "")
-        failure_type = None if ok else self._infer_failure_type(stdout=stdout, stderr=stderr)
-
         if ok:
             return SkillOutput(
                 success=True,
@@ -45,10 +45,16 @@ class TestRunnerSkill(Skill):
                 },
             )
 
+        if result.get("timed_out"):
+            failure_type = "timeout"
+        elif result.get("error") and result.get("exit_code") is None:
+            failure_type = "command_blocked"
+        else:
+            failure_type = self._infer_failure_type(stdout=stdout, stderr=stderr)
         return SkillOutput(
             success=False,
-            summary=f"Tests failed: {command}",
-            error=failure_type or "test_failure",
+            summary=str(result.get("error") or f"Tests failed: {command}"),
+            error=failure_type,
             data={
                 "executed_command": command,
                 "stdout": stdout,

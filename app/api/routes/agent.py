@@ -32,6 +32,7 @@ from app.v1.tools.registry import ToolRegistry
 from app.v3.contracts.execution_contracts import ExecutionReport
 from app.v3.contracts.graph_contracts import GraphInspection, TaskGraph
 from app.v3.contracts.planning_contracts import PlanningResult
+from app.v3.governance.execution_budget import ExecutionBudgetState
 from app.v3.runner import inspect_v3_graph, plan_v3_graph, run_v3
 from app.v3.runtime.skill_executor import SkillExecutor
 from app.v3 import build_default_skill_registry
@@ -127,8 +128,12 @@ class AgentRunRequest(BaseModel):
     service_token: str | None = Field(default=None, description="可覆盖的 Service Token。")
     system_prompt: str = Field(default="You are a helpful assistant.", description="系统提示词。")
     temperature: float = Field(default=0.0, description="采样温度。")
-    max_steps: int = Field(default=3, ge=1, le=20, description="最大执行步数。")
-    run_timeout_seconds: int = Field(default=120, ge=1, le=1800, description="单次运行超时时间。")
+    max_steps: int = Field(
+        default_factory=lambda: 3, ge=1, le=100, description="V1/V2 默认 3 步，最多 20 步。V3 默认且最多 100 步。"
+    )
+    run_timeout_seconds: int = Field(
+        default_factory=lambda: 120, ge=1, le=1800, description="运行时限，省略时 V1/V2 为 120 秒，V3 为 600 秒。"
+    )
     include_trace: bool = Field(default=False, description="是否在响应中附带简版 Trace。")
     include_events: bool = Field(default=True, description="v3 是否在响应中附带本地事件记录。")
     autonomy_enabled: bool = Field(default=False, description="v3 是否启用受控自治 follow-up 能力。")
@@ -172,6 +177,13 @@ class AgentRunRequest(BaseModel):
             raise ValueError("v1/v2 请求必须提供 task。")
         if self.version == "v3" and not (str(self.task or "").strip() or self.graph is not None):
             raise ValueError("v3 请求必须提供 task(goal) 或 graph。")
+        if self.version == "v3":
+            if "max_steps" not in self.model_fields_set:
+                self.max_steps = ExecutionBudgetState.max_steps
+            if "run_timeout_seconds" not in self.model_fields_set:
+                self.run_timeout_seconds = int(ExecutionBudgetState.max_runtime_seconds)
+        elif self.max_steps > 20:
+            raise ValueError("v1/v2 的 max_steps 不能超过 20。")
         return self
 
 
@@ -353,6 +365,8 @@ def _run_agent_impl(request: AgentRunRequest) -> AgentRunResponse:
                         if request.v3_coding_execution_mode == "external" and request.v2_external_coding is not None
                         else None
                     ),
+                    max_steps=request.max_steps,
+                    max_runtime_seconds=request.run_timeout_seconds,
                     autonomy_enabled=request.autonomy_enabled,
                     plan_only=request.plan_only,
                     include_events=request.include_events,
@@ -367,13 +381,15 @@ def _run_agent_impl(request: AgentRunRequest) -> AgentRunResponse:
         report = result.get("report")
         planning = result.get("planning")
         inspection = result.get("inspection")
-        run_id = (
-            report.run_id
-            if report is not None
-            else (planning.graph.run_id if planning is not None else "")
-        )
-        status_value = report.status.value if report is not None else ("planned" if planning is not None else None)
-        step_count = len(report.execution_nodes) if report is not None else (len(planning.graph.nodes) if planning is not None else 0)
+        if report is not None:
+            run_id = report.run_id
+            status_value = report.status.value
+            step_count = len(report.execution_nodes)
+        else:
+            planned_graph = inspection.graph if inspection is not None else planning.graph
+            run_id = planned_graph.run_id
+            status_value = "planned"
+            step_count = len(planned_graph.nodes)
         answer = report.model_dump_json(indent=2) if report is not None else "plan_only=true"
         return AgentRunResponse(
             answer=answer,
@@ -445,7 +461,7 @@ def _run_agent_impl(request: AgentRunRequest) -> AgentRunResponse:
                         task=request.task,
                         session_id=session_id,
                         tool_registry=tool_registry,
-                        workspace_root=resolved_workdir or settings.workdir or ".",
+                        workspace_root=tool_registry.workspace_root,
                         reasoning_mode=request.reasoning_mode,
                         max_steps=request.max_steps,
                         run_timeout_seconds=request.run_timeout_seconds,
@@ -524,10 +540,12 @@ def _run_agent_impl(request: AgentRunRequest) -> AgentRunResponse:
 
         trace: list[dict[str, object]] = []
         if request.include_trace and result.run_id:
-            trace = [
-                event.model_dump()
-                for event in get_trace_repository().query_timeline(result.run_id)
-            ]
+            repository = get_trace_repository()
+            if request.version == "v1" and result.plan:
+                events = repository.query_timeline_by_root(result.run_id)
+            else:
+                events = repository.query_timeline(result.run_id)
+            trace = [event.model_dump() for event in events]
 
         logger.info(
             "Completed API run request: status=%s step_count=%s run_id=%s",
@@ -564,7 +582,7 @@ def run_agent_legacy(request: AgentRunRequest) -> AgentRunResponse:
 @router.post("/plan", response_model=AgentPlanResponse, status_code=status.HTTP_200_OK)
 async def plan_agent(request: AgentPlanRequest) -> AgentPlanResponse:
     """生成结构化计划；当前由 v3 planning 提供。"""
-    resolved_workdir = request.workdir or request.project_root or "."
+    resolved_workdir = request.workdir or request.project_root or settings.workdir or "."
     resolved_model = request.model or get_effective_llm_model()
     has_auth = bool(request.api_key or request.service_token or settings.llm_api_key or settings.llm_service_token)
     provider = None

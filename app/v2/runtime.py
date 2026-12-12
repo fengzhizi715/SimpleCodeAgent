@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -49,7 +50,7 @@ class OrchestratorRuntime:
         self.context_builder = context_builder or ContextBuilder()
 
     def _timestamp(self) -> str:
-        return datetime.now(UTC).isoformat()
+        return datetime.now(timezone.utc).isoformat()
 
     def _make_trace_event(
         self,
@@ -129,20 +130,28 @@ class OrchestratorRuntime:
             provider=provider,
             model=model,
             reasoning_mode=reasoning_mode,
-            tool_registry=tool_registry,
+            tool_registry=tool_registry if use_rag else tool_registry.without("retrieve_docs"),
             trace_repository=self.trace_repository,
             trace_recorder=trace_recorder,
             workspace_root=Path(workspace_root).resolve(),
             session_id=session_id,
             run_id=run_id,
         )
-        delegation_client = OrchestratorDelegationClient(self._call_agent)
         trace_events: list[TraceEvent] = []
         delegation_records: list[DelegationRecord] = []
         delegation_start_event_ids: dict[str, str] = {}
         aggregate_usage = RunUsage()
         aggregate_metrics = RunMetrics()
-        started_at = datetime.now(UTC)
+        # 所有委派（包括自动 review、失败回流和 replan）共用本次运行的策略和统计。
+        delegation_client = OrchestratorDelegationClient(
+            partial(
+                self._call_agent,
+                allowed_agents=allowed_agents,
+                aggregate_usage=aggregate_usage,
+                aggregate_metrics=aggregate_metrics,
+            )
+        )
+        started_at = datetime.now(timezone.utc)
         self.v2_repository.ensure_session(session_id)
         self.v2_repository.ensure_run(
             run_id=run_id,
@@ -194,11 +203,6 @@ class OrchestratorRuntime:
             delegation_start_event_ids=delegation_start_event_ids,
             parent_event_id=run_started_event.id,
         )
-        self._accumulate_agent_result(
-            aggregate_usage=aggregate_usage,
-            aggregate_metrics=aggregate_metrics,
-            result=planner_result,
-        )
         if planner_result.status != "completed":
             return self._build_failure_result(
                 run_id=run_id,
@@ -248,7 +252,7 @@ class OrchestratorRuntime:
         replan_count = 0
         step_index = 0
         while workspace.current_plan and step_index < len(workspace.current_plan.steps):
-            elapsed_seconds = (datetime.now(UTC) - started_at).total_seconds()
+            elapsed_seconds = (datetime.now(timezone.utc) - started_at).total_seconds()
             if elapsed_seconds >= run_timeout_seconds:
                 return self._build_failure_result(
                     run_id=run_id,
@@ -320,11 +324,8 @@ class OrchestratorRuntime:
                 delegation_start_event_ids=delegation_start_event_ids,
                 parent_event_id=run_started_event.id,
             )
-            self._accumulate_agent_result(
-                aggregate_usage=aggregate_usage,
-                aggregate_metrics=aggregate_metrics,
-                result=result,
-            )
+            step.status = "completed" if result.status == "completed" else "failed"
+            step.output_summary = result.error_message or result.summary
             self._apply_agent_result(
                 result=result,
                 step_task=step_task,
@@ -357,13 +358,16 @@ class OrchestratorRuntime:
                         step=step,
                         review_strategy=review_strategy,
                     )
-                step.status = "completed"
-                step.output_summary = result.summary
                 step_index += 1
                 continue
-            step.status = "failed"
-            step.output_summary = result.error_message or result.summary
-            if step_task.target_agent == "tester" and workspace.latest_test_result is not None:
+            can_continue = executed_steps < max_steps and (datetime.now(timezone.utc) - started_at).total_seconds() < run_timeout_seconds
+            if (
+                can_continue
+                and step_task.target_agent == "tester"
+                and "coder" in allowed_agents
+                and result.status == "retryable"
+                and step.retry_count < step.max_retries
+            ):
                 recovered = self._handle_test_failure_feedback(
                     workspace=workspace,
                     context=context,
@@ -375,9 +379,10 @@ class OrchestratorRuntime:
                 if recovered:
                     step.retry_count += 1
                     step.status = "pending"
+                    self.v2_repository.save_workspace(workspace)
                     continue
 
-            if replan_count < max_replans:
+            if can_continue and replan_count < max_replans:
                 replan_count += 1
                 replanned = self._replan(
                     workspace=workspace,
@@ -441,7 +446,7 @@ class OrchestratorRuntime:
         )
         self._record_trace(trace_events, trace_recorder, finished_event)
         self.trace_repository.save_events(run_id, trace_events)
-        duration_seconds = max((datetime.now(UTC) - started_at).total_seconds(), 0.0)
+        duration_seconds = max((datetime.now(timezone.utc) - started_at).total_seconds(), 0.0)
         final_result = RunResult(
             id=run_id,
             model=model,
@@ -540,6 +545,9 @@ class OrchestratorRuntime:
     def _call_agent(
         self,
         *,
+        allowed_agents: set[str],
+        aggregate_usage: RunUsage,
+        aggregate_metrics: RunMetrics,
         agent_id: str,
         task: AgentTask,
         workspace: SharedWorkspace,
@@ -550,15 +558,6 @@ class OrchestratorRuntime:
         parent_event_id: str | None = None,
     ) -> AgentResult:
         agent = self.registry.get(agent_id)
-        if agent is None:
-            return AgentResult(
-                task_id=task.task_id,
-                agent_id=agent_id,
-                status="failed",
-                summary=f"Agent not found: {agent_id}",
-                error_message=f"Agent not found: {agent_id}",
-            )
-        prompt_context = self.context_builder.build(agent=agent.spec, task=task, workspace=workspace)
         delegation_explanation = str(task.input_data.get("delegation_explanation") or "")
         if delegation_explanation:
             orchestrator_context = workspace.private_context.setdefault("orchestrator", {})
@@ -621,11 +620,38 @@ class OrchestratorRuntime:
         )
         delegation_start_event_ids[task.task_id] = delegation_started_event.id
         self._record_trace(trace_events, context.trace_recorder, delegation_started_event)
-        result = agent.run(task=task, workspace=workspace, context=context, prompt_context=prompt_context)
+        try:
+            if agent is None or agent_id not in allowed_agents or agent.spec.availability != "enabled":
+                raise ValueError(f"Agent unavailable: {agent_id}")
+            prompt_context = self.context_builder.build(agent=agent.spec, task=task, workspace=workspace)
+            result = agent.run(task=task, workspace=workspace, context=context, prompt_context=prompt_context)
+            self._accumulate_agent_result(
+                aggregate_usage=aggregate_usage, aggregate_metrics=aggregate_metrics, result=result,
+            )
+            if agent_id == "planner" and result.status == "completed":
+                plan = Plan.model_validate(result.output_data.get("plan"))
+                if not plan.steps:
+                    raise ValueError("Planner 未返回可执行步骤。")
+            if agent_id == "tester":
+                report = TestReport.model_validate(result.output_data.get("test_report"))
+                if (result.status == "completed") != (report.status == "passed"):
+                    raise ValueError(f"Tester 返回状态 {result.status} 与测试报告 {report.status} 不一致。")
+        except Exception as exc:
+            logger.exception("Delegation failed: agent=%s run_id=%s", agent_id, context.run_id)
+            message = f"{agent_id} 委派失败：{exc}"
+            result = AgentResult(
+                task_id=task.task_id, agent_id=agent_id, status="failed",
+                summary=message, error_message=message,
+            )
+            if agent_id == "tester":
+                result.output_data["test_report"] = TestReport(
+                    status="blocked", executed_command=str(task.input_data.get("command") or ""),
+                    summary=message, failure_type="delegation_error",
+                ).model_dump()
         delegation.status = "completed" if result.status == "completed" else "failed"
         delegation.error_message = result.error_message
         delegation.summary = result.summary
-        delegation.finished_at = datetime.now(UTC).isoformat()
+        delegation.finished_at = datetime.now(timezone.utc).isoformat()
         self.v2_repository.save_delegation(delegation)
         self._record_trace(
             trace_events,
@@ -657,7 +683,6 @@ class OrchestratorRuntime:
         workspace_store.upsert_agent_artifacts(result.artifacts)
         if step_task.target_agent == "analyst":
             merged_analysis = workspace_store.merge_analyst_context(result.output_data)
-            summary = str(merged_analysis.get("project_summary") or result.summary)
             workspace_store.add_artifact(
                 key="project_summary",
                 artifact_type="analysis",
@@ -769,10 +794,10 @@ class OrchestratorRuntime:
         delegation_client: OrchestratorDelegationClient,
         trace_events: list[TraceEvent],
         delegation_records: list[DelegationRecord],
-        failed_step,
+        failed_step: PlanStep,
     ) -> bool:
         test_result = workspace.latest_test_result
-        if test_result is None:
+        if test_result is None or test_result.status != "failed":
             return False
         # 未收集到任何用例时，Coder 没有可修复的断言/栈，回流只会空转打满步数；交给 RePlan / 新计划处理。
         if test_result.failure_type == "no_tests_collected":
@@ -794,7 +819,7 @@ class OrchestratorRuntime:
             input_data={"test_report": test_result.model_dump()},
             success_criteria=["修复当前失败原因，并给出变更摘要"],
             retry_count=failed_step.retry_count,
-            max_retries=1,
+            max_retries=failed_step.max_retries,
         )
         coder_result = delegation_client.delegate(
             agent_id="coder",
@@ -812,6 +837,14 @@ class OrchestratorRuntime:
             step_task=feedback_task,
             workspace_store=WorkspaceStore(workspace, workspace_root=context.workspace_root),
         )
+        if coder_result.artifacts:
+            self.v2_repository.save_artifacts(
+                run_id=context.run_id,
+                session_id=context.session_id,
+                artifacts=self._prepare_artifacts(
+                    artifacts=coder_result.artifacts, workspace=workspace, producer_agent="coder",
+                ),
+            )
         return True
 
     def _replan(
@@ -822,7 +855,7 @@ class OrchestratorRuntime:
         delegation_client: OrchestratorDelegationClient,
         trace_events: list[TraceEvent],
         delegation_records: list[DelegationRecord],
-        failed_step,
+        failed_step: PlanStep,
     ) -> bool:
         replan_context = {
             "failed_step_id": failed_step.id,
@@ -849,6 +882,8 @@ class OrchestratorRuntime:
             payload={"failed_step_id": failed_step.id, "replan_context": replan_context},
         )
         self._record_trace(trace_events, context.trace_recorder, replan_started_event)
+        orchestrator_context = workspace.private_context["orchestrator"]
+        rag_settings = {key: orchestrator_context[key] for key in ("rag_enabled", "rag_id", "rag_ids") if key in orchestrator_context}
         planner_result = delegation_client.delegate(
             agent_id="planner",
             task=AgentTask(
@@ -863,8 +898,7 @@ class OrchestratorRuntime:
                 target_agent="planner",
                 input_data={
                     "replan_context": replan_context,
-                    "rag_id": workspace.private_context.get("orchestrator", {}).get("rag_id", "default"),
-                    "rag_ids": workspace.private_context.get("orchestrator", {}).get("rag_ids", ["default"]),
+                    **rag_settings,
                     "delegation_explanation": self._explain_delegation(
                         target_agent="planner",
                         task_goal="根据失败结果重新规划。",
@@ -881,9 +915,16 @@ class OrchestratorRuntime:
             parent_event_id=replan_started_event.id,
         )
         if planner_result.status != "completed":
+            self._record_trace(
+                trace_events, context.trace_recorder,
+                self._make_trace_event(
+                    run_id=context.run_id, session_id=context.session_id, actor="orchestrator",
+                    action="replan", status="failed", output_summary=planner_result.summary,
+                    event_type="replan_finished", message="Replan failed.", parent_event_id=replan_started_event.id,
+                ),
+            )
             return False
         plan = Plan.model_validate(planner_result.output_data.get("plan", {}))
-        orchestrator_context = workspace.private_context.get("orchestrator", {})
         policy = orchestrator_context.get("policy", {}) if isinstance(orchestrator_context, dict) else {}
         plan = self._filter_plan_by_enabled_agents(
             plan=plan,
@@ -969,7 +1010,7 @@ class OrchestratorRuntime:
         return str(getattr(step, "suggested_agent", None) or "coder")
 
     def _normalize_enabled_agents(self, enabled_agents: set[str] | list[str] | tuple[str, ...] | None) -> set[str]:
-        registered = {spec.agent_id for spec in self.registry.list_specs()}
+        registered = {spec.agent_id for spec in self.registry.list_available()}
         if enabled_agents is None:
             allowed = set(registered)
         else:
@@ -1086,15 +1127,15 @@ class OrchestratorRuntime:
         kept_steps: list[PlanStep] = []
         skipped: list[dict[str, object]] = []
         disabled_adjustments: list[str] = []
-        disabled_agents = {
-            str(step.suggested_agent)
-            for step in plan.steps
-            if step.suggested_agent and step.suggested_agent not in enabled_agents
-        }
+        disabled_agents: set[str] = set()
         for step in plan.steps:
-            if not step.suggested_agent or step.suggested_agent in enabled_agents:
+            target = self._resolve_step_target_agent(step)
+            if target != step.suggested_agent:
+                step = step.model_copy(update={"suggested_agent": target})
+            if target in enabled_agents:
                 kept_steps.append(step)
                 continue
+            disabled_agents.add(target)
             adjustment = self._describe_disabled_agent_adjustment(step=step, enabled_agents=enabled_agents)
             skipped.append(
                 {
@@ -1300,6 +1341,8 @@ class OrchestratorRuntime:
         workspace: SharedWorkspace,
         delegation_records: list[DelegationRecord],
     ) -> str | None:
+        if workspace.current_plan is None or not workspace.current_plan.steps:
+            return "当前启用的 Agent 无法执行计划中的任何步骤。"
         if workspace.latest_test_result is not None and workspace.latest_test_result.status != "passed":
             return (
                 "最后一次验证未通过，不能将本次运行标记为完成。"
@@ -1393,7 +1436,7 @@ class OrchestratorRuntime:
         )
         self._record_trace(trace_events, trace_recorder, failure_event)
         self.trace_repository.save_events(run_id, trace_events)
-        duration_seconds = max((datetime.now(UTC) - started_at).total_seconds(), 0.0)
+        duration_seconds = max((datetime.now(timezone.utc) - started_at).total_seconds(), 0.0)
         failed_result = RunResult(
             id=run_id,
             model=model,

@@ -27,11 +27,11 @@ ALLOWED_EXECUTABLES = {
     "cmake",
     "ctest",
     "make",
-    "codex",
-    "cursor",
-    "cursor-agent",
     ".venv/bin/python",
 }
+
+VERIFICATION_MODULES = {"pytest", "unittest", "compileall", "py_compile", "doctest", "ruff"}
+BRANCH_QUERY_FLAGS = {"--list", "--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose"}
 
 BLOCKED_EXECUTABLES = {
     "rm",
@@ -83,6 +83,11 @@ class ShellRunTool(Tool):
 
     DEFAULT_MAX_OUTPUT_CHARS = 10_000
 
+    def __init__(self, workspace_root: str | Path | None = None, *, extra_executable: str | None = None) -> None:
+        super().__init__(workspace_root)
+        # 仅可由创建工具的受信调用方授权。模型的工具参数不能扩展白名单。
+        self._extra_executable = extra_executable
+
     @property
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
@@ -125,7 +130,10 @@ class ShellRunTool(Tool):
             return parsed_command
         command_argv = parsed_command
 
-        workdir = self.resolve_path(raw_workdir)
+        try:
+            workdir = self.resolve_path(raw_workdir)
+        except AppError as exc:
+            return self.error(tool_call_id=tool_call_id, message=str(exc), command=command)
         if not workdir.exists() or not workdir.is_dir():
             return self.error(
                 tool_call_id=tool_call_id,
@@ -195,6 +203,13 @@ class ShellRunTool(Tool):
                 workdir=str(workdir),
                 detail=str(exc),
             )
+        except OSError as exc:
+            return self.error(
+                tool_call_id=tool_call_id,
+                message=f"Cannot start command: {exc}",
+                command=command,
+                workdir=str(workdir),
+            )
         except subprocess.TimeoutExpired as exc:
             logger.error("Shell command timed out: timeout=%ss command=%s", timeout, command)
             stdout, stdout_truncated = self._truncate_output(exc.stdout or "", max_output_chars)
@@ -236,7 +251,7 @@ class ShellRunTool(Tool):
                 message=f"Blocked command: {executable}",
                 command=command,
             )
-        if executable not in ALLOWED_EXECUTABLES and executable_name not in ALLOWED_EXECUTABLES:
+        if executable not in ALLOWED_EXECUTABLES and executable != self._extra_executable:
             return self.error(
                 tool_call_id=tool_call_id,
                 message=f"Command is not allowed: {executable}",
@@ -270,16 +285,18 @@ class ShellRunTool(Tool):
         executable_name = Path(argv[0]).name
 
         if executable_name in {"python", "python3"}:
-            if any(arg == "-c" or arg.startswith("-c") for arg in argv[1:]):
+            version_query = argv[1:] in (["--version"], ["-V"])
+            verification = len(argv) >= 3 and argv[1] == "-m" and argv[2] in VERIFICATION_MODULES
+            if not (version_query or verification):
                 return self.error(
                     tool_call_id=tool_call_id,
-                    message="Inline Python execution via -c is not allowed.",
+                    message="Python command is not allowed. Use -m with a verification module.",
                     command=command,
                 )
-        if argv[0] == ".venv/bin/python" and any(arg == "-c" or arg.startswith("-c") for arg in argv[1:]):
+        if executable_name == "git" and argv[1:2] == ["branch"] and any(arg not in BRANCH_QUERY_FLAGS for arg in argv[2:]):
             return self.error(
                 tool_call_id=tool_call_id,
-                message="Inline Python execution via -c is not allowed.",
+                message="Git branch modification is not allowed. Use a branch query flag.",
                 command=command,
             )
 
@@ -321,8 +338,11 @@ class ShellRunTool(Tool):
             return True
         return "/" not in arg and "." not in arg
 
-    def _truncate_output(self, value: str, max_chars: int) -> tuple[str, bool]:
+    def _truncate_output(self, value: str | bytes, max_chars: int) -> tuple[str, bool]:
         """截断 stdout/stderr，避免大输出撑爆 trace。"""
+        # TimeoutExpired 在 text=True 下仍可能携带未解码的部分输出。
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
         if max_chars <= 0:
             return "", bool(value)
         if len(value) <= max_chars:

@@ -13,6 +13,22 @@ from app.core.config import BASE_DIR
 from app.core.exceptions import AppError
 
 
+def validate_file_edit(mode: str, arguments: dict[str, object]) -> str | None:
+    """在写入前校验必填字段，区分缺失值和显式写入空字符串。"""
+    path = arguments.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return "File path must be a non-empty string."
+    if mode == "replace":
+        old_text = arguments.get("old_text")
+        if not isinstance(old_text, str) or not old_text:
+            return "old_text must be a non-empty string."
+        if not isinstance(arguments.get("new_text"), str):
+            return "new_text must be a string."
+    elif not isinstance(arguments.get("content"), str):
+        return "content must be a string."
+    return None
+
+
 class Tool(ABC):
     """所有工具的抽象基类。"""
 

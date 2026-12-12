@@ -401,7 +401,7 @@ class PlanExecutor:
         Returns:
             (RunResult, PlanStep) 元组。返回的 PlanStep 是更新后的副本，原始 step 不会被原地修改。
         """
-        last_result: RunResult | None = None
+        attempts: list[RunResult] = []
         # Create a working copy to avoid mutating the original step
         working_step = step.model_copy()
         total_attempts = max(1, working_step.max_retries + 1)
@@ -424,11 +424,10 @@ class PlanExecutor:
                 parent_run_id=root_run_id,
             )
             if direct_result is not None:
-                last_result = direct_result
+                attempts.append(direct_result)
                 working_step = working_step.model_copy(update={"output_summary": direct_result.final_output})
                 if self._is_success_status(direct_result.status):
-                    working_step = working_step.model_copy(update={"status": "completed"})
-                    return direct_result, working_step
+                    break
                 continue
 
             step_prompt = self._build_step_prompt(
@@ -462,6 +461,7 @@ class PlanExecutor:
             normalized_write_candidate = self.direct_tool_executor.normalize_write_candidate_result(last_result)
             if normalized_write_candidate is not None:
                 last_result = normalized_write_candidate
+            attempts.append(last_result)
             followup_direct_result = self.direct_tool_executor.run_followup_direct_plan_tool_step(
                 session_id=session_id,
                 model=model,
@@ -475,21 +475,21 @@ class PlanExecutor:
             )
             if followup_direct_result is not None:
                 last_result = followup_direct_result
+                attempts.append(last_result)
             working_step = working_step.model_copy(update={"output_summary": last_result.final_output})
             if self._is_success_status(last_result.status):
-                working_step = working_step.model_copy(update={"status": "completed"})
-                return last_result, working_step
+                break
 
-        working_step = working_step.model_copy(update={"status": "failed"})
-        return last_result or RunResult(
-            id="planner-step-fallback",
-            model=model,
-            reasoning_mode=reasoning_mode,
-            choices=[],
-            session_id=session_id,
-            status="failed",
-            final_output=f"步骤执行失败：{working_step.title}",
-        ), working_step
+        # 以最后一次执行判断成败。重试和模型输出后的直接工具调用都计入本步骤消耗。
+        final = attempts[-1]
+        status = "completed" if self._is_success_status(final.status) else "failed"
+        if len(attempts) > 1:
+            final = final.model_copy(update={
+                "step_count": sum(item.step_count for item in attempts),
+                "usage": self._merge_usage([item.usage for item in attempts]),
+                "metrics": self._merge_metrics([item.metrics for item in attempts]),
+            })
+        return final, working_step.model_copy(update={"status": status})
 
     def _build_step_prompt(
         self,

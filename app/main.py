@@ -26,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
 
-def main() -> None:
+def main() -> int:
     """启动命令行应用。"""
     args = build_parser().parse_args()
     logger.info(
@@ -56,27 +56,16 @@ def main() -> None:
         logger.exception("Application failed: %s", exc)
         sys.exit(1)
 
-    if version == "v3":
-        report = result["report"]
-        logger.info(
-            "Run completed: version=%s run_id=%s graph_id=%s status=%s",
-            version,
-            report.run_id,
-            report.graph_id,
-            report.status.value,
-        )
-        print_run_result(result=result, version=version, session_id=session_id, trace_lines=trace_lines)
-        return
-
+    report = result["report"] if isinstance(result, dict) else result
     logger.info(
-        "Run completed: version=%s run_id=%s session_id=%s step_count=%s",
+        "Run finished: version=%s run_id=%s session_id=%s status=%s",
         version,
-        result.run_id,
-        result.session_id,
-        result.step_count,
+        report.run_id,
+        session_id,
+        report.status,
     )
-    print_run_result(result=result, version=version, session_id=session_id, trace_lines=trace_lines)
+    return print_run_result(result=result, version=version, session_id=session_id, trace_lines=trace_lines)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

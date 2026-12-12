@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from app.contracts.agent import AgentArtifact, AgentResult, AgentSpec, AgentTask, SharedWorkspace
 from app.contracts.run import RunMetrics
+from app.v1.tools.registry import ToolRegistry
+from app.v1.tools.shell_run import ShellRunTool
 from app.v2.agent_impls.llm_utils import parse_tool_content
 from app.v2.agent_impls.workspace_diff import build_workspace_diff, snapshot_workspace
 from app.v2.base import AgentBase, AgentContext
-from app.v2.external_command_templates import build_external_command_from_template
+from app.v2.external_command_templates import build_external_command_from_template, resolve_external_binary
 
 
 class ExternalCodingAgent(AgentBase):
@@ -83,8 +87,17 @@ class ExternalCodingAgent(AgentBase):
                     error_message=message,
                 )
 
+        # 外部 CLI 权限只对本次委派生效，保留宿主自定义的 shell 工具和禁用策略。
+        registry = context.tool_registry
+        shell = registry.get("shell_run")
+        if type(shell) is ShellRunTool and effective_agent in {"codex_cli", "cursor_cli"}:
+            executable = resolve_external_binary(effective_agent, external_policy)
+            if Path(executable).name in {"codex", "cursor", "cursor-agent"}:
+                registry = ToolRegistry(shell.workspace_root)
+                registry.register(ShellRunTool(shell.workspace_root, extra_executable=executable))
+
         before_snapshot = snapshot_workspace(context.workspace_root)
-        shell_result = context.tool_registry.execute_tool(
+        shell_result = registry.execute_tool(
             tool_name="shell_run",
             arguments={
                 "command": command,

@@ -7,7 +7,7 @@ from typing import Any
 from app.v3.contracts.agent_message_contracts import AgentMessage
 from app.v3.contracts.event_contracts import EventType, V3Event
 from app.v3.contracts.execution_contracts import ExecutionNode, TriggerDiagnostic
-from app.v3.contracts.graph_contracts import TaskGraph
+from app.v3.contracts.graph_contracts import TaskGraph, TaskNodeStatus
 from app.v3.events.event_bus import EventBus
 from app.v3.events.event_store import EventStore
 from app.v3.graph.graph_validator import GraphValidator
@@ -57,6 +57,8 @@ class ExecutionKernel:
         """
         if not skip_validation:
             self.validator.validate(graph)
+        if any(node.status != TaskNodeStatus.PENDING for node in graph.nodes):
+            raise ValueError("A new graph run requires pending nodes")
         context = ExecutionContext(
             run_id=graph.run_id,
             graph_id=graph.graph_id,
@@ -89,9 +91,9 @@ class ExecutionKernel:
         return result
 
     async def _publish(self, event: V3Event) -> None:
+        if self.budget is not None and not self.budget.consume_event():
+            return
         if self.event_store is not None:
             self.event_store.append(event)
-        if self.budget is not None and self.budget.events_exhausted:
-            return
         if self.event_bus is not None:
             await self.event_bus.publish(event)

@@ -8,14 +8,14 @@ Supports limited, auditable execution expansion:
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.v3.contracts.graph_contracts import TaskGraph, TaskNode
+from app.v3.contracts.graph_contracts import TaskNode
 
 
 class ExpansionType(str, Enum):
@@ -67,7 +67,7 @@ class ExpansionRequest(BaseModel):
     status: ExpansionStatus = ExpansionStatus.PENDING
     rejection_reason: str | None = None
 
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     applied_at: datetime | None = None
 
     metadata: dict[str, Any] = Field(default_factory=dict)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -29,5 +29,5 @@ class TraceEvent(BaseModel):
     parent_event_id: str | None = None
     event_type: str
     message: str
-    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     payload: dict[str, Any] = Field(default_factory=dict)

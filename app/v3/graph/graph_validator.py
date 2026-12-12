@@ -21,6 +21,8 @@ class GraphValidator:
     def _validate_structure(self, graph: TaskGraph) -> None:
         """Validate node uniqueness, dependency existence, and acyclicity."""
         node_ids = [node.node_id for node in graph.nodes]
+        if not node_ids:
+            raise ValueError("Graph requires at least one node")
         if len(node_ids) != len(set(node_ids)):
             raise ValueError("Graph contains duplicate node_id values")
 

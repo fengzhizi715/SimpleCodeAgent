@@ -54,6 +54,24 @@ class ChromaVectorStore:
             embeddings=embeddings,
         )
 
+    def replace_sources(
+        self,
+        sources: list[str],
+        chunks: list[DocumentChunk],
+        embeddings: list[list[float]],
+        rag_id: str | None = None,
+    ) -> int:
+        """完整重建指定来源，先写入新内容，成功后才清除多余的旧分块。"""
+        if not sources:
+            return 0
+        collection = self._collection_for_rag_id(rag_id)
+        previous = collection.get(where={"source": {"$in": sources}}, include=[])
+        stale_ids = set(previous["ids"]).difference(chunk.chunk_id for chunk in chunks)
+        self.upsert(chunks, embeddings, rag_id=rag_id)
+        if stale_ids:
+            collection.delete(ids=sorted(stale_ids))
+        return len(stale_ids)
+
     def query(
         self,
         query_embedding: list[float],
